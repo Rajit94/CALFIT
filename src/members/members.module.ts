@@ -6,10 +6,11 @@ import { MembersController } from './members.controller.js';
 import { MembersService } from './members.service.js';
 import { MembershipService } from './membership.service.js';
 
-// GymsModule exports GymAccessService.
+// GymsModule exports GymAccessService. MembersService is exported for the member import.
 @Module({
   imports: [GymsModule],
   controllers: [MembersController, InvitationController],
   providers: [MembersService, MembershipService, InvitationService],
+  exports: [MembersService], // used by the member import
 })
 export class MembersModule {}

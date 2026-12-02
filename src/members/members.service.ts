@@ -29,6 +29,25 @@ const MEMBER_SELECT = {
 const memberNotFound = (): NotFoundException =>
   new NotFoundException({ code: 'MEMBER_NOT_FOUND', message: 'Member not found.' });
 
+// Either the normal client or the client of an interactive transaction. Both expose the same table delegates.
+export type MemberDb = Pick<PrismaService, 'gymMember' | 'user' | 'consentRecord' | 'auditLog'>;
+
+export interface ExistingMembership {
+  id: string;
+  status: string;
+  userId: string | null;
+}
+
+export interface AddWithinInput {
+  ownerId: string;
+  gymId: string;
+  name: string;
+  phone: string; // already validated, +91XXXXXXXXXX
+  existing: ExistingMembership | null; // from findExistingMembership, read with the SAME client
+  ip: string | undefined;
+  now: Date;
+}
+
 export interface MemberSummary {
   active: number;
   invited: number;
@@ -97,85 +116,15 @@ export class MembersService {
     const access = await this.access.requireOwner(ownerId, gymId);
     this.access.assertWritable(access);
 
-    // A row may already exist: first by the number the owner invited, then by a registered user with this number.
-    let existing = await this.prisma.gymMember.findFirst({
-      where: { gymId, role: 'MEMBER', invitedPhone: dto.phone },
-      select: { id: true, status: true, userId: true },
-    });
-    if (!existing) {
-      const person = await this.prisma.user.findUnique({
-        where: { phone: dto.phone },
-        select: { id: true },
-      });
-      if (person) {
-        existing = await this.prisma.gymMember.findFirst({
-          where: { gymId, role: 'MEMBER', userId: person.id },
-          select: { id: true, status: true, userId: true },
-        });
-      }
-    }
-    if (existing && existing.status !== 'REMOVED' && existing.status !== 'REJECTED') {
-      throw conflict(
-        'MEMBER_EXISTS',
-        'This phone number is already in your member list or has a pending request.',
-      );
-    }
+    const existing = await this.findExistingMembership(this.prisma, gymId, dto.phone);
+    this.assertCanAdd(existing);
 
-    const target = existing;
     const now = new Date();
     let memberId: string;
     try {
-      memberId = await this.prisma.$transaction(async (tx) => {
-        let id: string;
-        if (target) {
-          // A removed or rejected person: reuse the row (it may hold fee history). They must accept again,
-          // so WhatsApp consent given for the earlier membership is cleared.
-          await tx.gymMember.update({
-            where: { id: target.id },
-            data: {
-              status: 'INVITED',
-              invitedName: dto.name,
-              invitedPhone: dto.phone,
-              removedAt: null,
-              approvedAt: null,
-              approvedById: null,
-              whatsappConsent: false,
-              whatsappConsentAt: null,
-            },
-          });
-          if (target.userId) {
-            await tx.consentRecord.updateMany({
-              where: { userId: target.userId, gymId, type: 'WHATSAPP', revokedAt: null },
-              data: { revokedAt: now },
-            });
-          }
-          id = target.id;
-        } else {
-          const created = await tx.gymMember.create({
-            data: {
-              gymId,
-              role: 'MEMBER',
-              status: 'INVITED',
-              invitedName: dto.name,
-              invitedPhone: dto.phone,
-            },
-            select: { id: true },
-          });
-          id = created.id;
-        }
-        await tx.auditLog.create({
-          data: {
-            actorId: ownerId,
-            gymId,
-            action: 'gym_member.added',
-            entityType: 'gym_member',
-            entityId: id,
-            metadata: { reAdded: target !== null }, // no phone number in the audit trail
-            ip: ip ?? null,
-          },
-        });
-        return id;
-      });
+      memberId = await this.prisma.$transaction((tx) =>
+        this.addWithin(tx, { ownerId, gymId, name: dto.name, phone: dto.phone, existing, ip, now }),
+      );
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw conflict('MEMBER_EXISTS', 'This phone number is already in your member list.');
@@ -183,6 +132,92 @@ export class MembersService {
       throw error;
     }
     return this.loadDetail(gymId, memberId);
+  }
+
+  // A row may already exist: first by the number the owner invited, then by a registered user with this number.
+  async findExistingMembership(db: MemberDb, gymId: string, phone: string): Promise<ExistingMembership | null> {
+    let existing = await db.gymMember.findFirst({
+      where: { gymId, role: 'MEMBER', invitedPhone: phone },
+      select: { id: true, status: true, userId: true },
+    });
+    if (!existing) {
+      const person = await db.user.findUnique({
+        where: { phone },
+        select: { id: true },
+      });
+      if (person) {
+        existing = await db.gymMember.findFirst({
+          where: { gymId, role: 'MEMBER', userId: person.id },
+          select: { id: true, status: true, userId: true },
+        });
+      }
+    }
+    return existing;
+  }
+
+  // Only removed or rejected people can be added again. Pending requests are never approved from here.
+  assertCanAdd(existing: ExistingMembership | null): void {
+    if (existing && existing.status !== 'REMOVED' && existing.status !== 'REJECTED') {
+      throw conflict(
+        'MEMBER_EXISTS',
+        'This phone number is already in your member list or has a pending request.',
+      );
+    }
+  }
+
+  // Creates the INVITED row, or reuses a removed or rejected one, with its audit entry. Must be given a
+  // transaction client and the result of findExistingMembership read through that same client. Never opens a transaction.
+  async addWithin(tx: MemberDb, input: AddWithinInput): Promise<string> {
+    const { ownerId, gymId, existing: target, now } = input;
+    let id: string;
+    if (target) {
+      // A removed or rejected person: reuse the row (it may hold fee history). They must accept again,
+      // so WhatsApp consent given for the earlier membership is cleared.
+      await tx.gymMember.update({
+        where: { id: target.id },
+        data: {
+          status: 'INVITED',
+          invitedName: input.name,
+          invitedPhone: input.phone,
+          removedAt: null,
+          approvedAt: null,
+          approvedById: null,
+          whatsappConsent: false,
+          whatsappConsentAt: null,
+        },
+      });
+      if (target.userId) {
+        await tx.consentRecord.updateMany({
+          where: { userId: target.userId, gymId, type: 'WHATSAPP', revokedAt: null },
+          data: { revokedAt: now },
+        });
+      }
+      id = target.id;
+    } else {
+      const created = await tx.gymMember.create({
+        data: {
+          gymId,
+          role: 'MEMBER',
+          status: 'INVITED',
+          invitedName: input.name,
+          invitedPhone: input.phone,
+        },
+        select: { id: true },
+      });
+      id = created.id;
+    }
+    await tx.auditLog.create({
+      data: {
+        actorId: ownerId,
+        gymId,
+        action: 'gym_member.added',
+        entityType: 'gym_member',
+        entityId: id,
+        metadata: { reAdded: target !== null }, // no phone number in the audit trail
+        ip: input.ip ?? null,
+      },
+    });
+    return id;
   }
 
   // Ends access at once (every request checks for an ACTIVE membership). Fee history, check-ins

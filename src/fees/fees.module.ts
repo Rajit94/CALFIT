@@ -11,5 +11,6 @@ import { PlansService } from './plans.service.js';
   imports: [GymsModule],
   controllers: [PlansController, FeesController],
   providers: [PlansService, FeesService, PaymentsService],
+  exports: [FeesService], // used by the member import
 })
 export class FeesModule {}

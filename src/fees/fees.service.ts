@@ -1,12 +1,12 @@
 import { Injectable } from '@nestjs/common';
-import { addDays } from '../common/date-only.js';
 import { fromDateOnly, istDateString } from '../common/profile/age.js';
 import { isUuid } from '../common/uuid.js';
 import { GymAccessService } from '../gyms/gym-access.service.js';
 import { conflict } from '../gyms/gym-errors.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { checkCycleDates } from './fee-cycle-dates.js';
+import type { CycleDates } from './fee-cycle-dates.js';
 import {
-
   fieldError,
   memberNotFound,
   membershipNotFound,
@@ -17,15 +17,43 @@ import { FEE_DETAIL_SELECT, FEE_SELECT } from './fee-select.js';
 import { feeStatusWhere } from './fee-status.js';
 import { toFeeItem, toMyFeeItem } from './fee-view.js';
 import type { FeeDetail, FeeItem, MyFeeItem } from './fee-view.js';
-import {
-  DUE_BEFORE_START_DAYS,
-  START_AHEAD_DAYS,
-  START_BACKDATE_DAYS,
-} from './fees.constants.js';
 import type { AssignFeeDto, ListFeesQuery } from './fees.schemas.js';
 import { fromPaise, toPaise } from './money.js';
 
+// Either the normal client or the client of an interactive transaction. Both expose the same table delegates.
+export type FeeDb = Pick<PrismaService, 'gymMember' | 'membershipPlan' | 'memberFee' | 'auditLog'>;
 
+export interface AssignablePlan {
+  id: string;
+  name: string;
+  durationDays: number;
+  price: unknown; // Prisma Decimal; read with toPaise
+  isActive: boolean;
+}
+
+export interface FeeCycleWrite {
+  ownerId: string;
+  gymId: string;
+  gymMemberId: string;
+  plan: AssignablePlan;
+  dates: CycleDates;
+  amountPaise: number;
+  planPaise: number;
+  amountReason: string | undefined;
+  ip: string | undefined;
+}
+
+// What the member import needs to create a first cycle inside its own transaction. The amount is always the plan price.
+export interface AssignWithinInput {
+  ownerId: string;
+  gymId: string;
+  gymMemberId: string;
+  planId: string;
+  startDate: string;
+  dueDate: string | undefined;
+  today: string;
+  ip: string | undefined;
+}
 
 @Injectable()
 export class FeesService {
@@ -46,7 +74,59 @@ export class FeesService {
     this.access.assertWritable(access);
     if (!isUuid(memberId)) throw memberNotFound();
 
-    const member = await this.prisma.gymMember.findFirst({
+    const member = await this.loadBillableMember(this.prisma, gymId, memberId);
+    const plan = await this.loadAssignablePlan(this.prisma, gymId, dto.planId);
+
+    const today = istDateString();
+    const dates = checkCycleDates(today, dto.startDate, dto.dueDate, plan.durationDays);
+
+    const planPaise = toPaise(plan.price);
+    const amountPaise = dto.amount ?? planPaise;
+    if (amountPaise !== planPaise && !dto.amountReason) {
+      throw fieldError('amountReason', 'Give a reason when the amount differs from the plan price.');
+    }
+
+    await this.assertNoOverlap(this.prisma, member.id, dates);
+
+    const feeId = await this.prisma.$transaction((tx) =>
+      this.writeFeeCycle(tx, {
+        ownerId,
+        gymId,
+        gymMemberId: member.id,
+        plan,
+        dates,
+        amountPaise,
+        planPaise,
+        amountReason: dto.amountReason,
+        ip,
+      }),
+    );
+    return loadFeeDetail(this.prisma, gymId, feeId, today);
+  }
+
+  // The same checks and write as assign(), all through ONE client, at the plan price. Used by the member import
+  // inside the transaction that also creates the membership. Does not check access and never opens a transaction.
+  async assignWithin(tx: FeeDb, input: AssignWithinInput): Promise<string> {
+    const member = await this.loadBillableMember(tx, input.gymId, input.gymMemberId);
+    const plan = await this.loadAssignablePlan(tx, input.gymId, input.planId);
+    const dates = checkCycleDates(input.today, input.startDate, input.dueDate, plan.durationDays);
+    const planPaise = toPaise(plan.price);
+    await this.assertNoOverlap(tx, member.id, dates);
+    return this.writeFeeCycle(tx, {
+      ownerId: input.ownerId,
+      gymId: input.gymId,
+      gymMemberId: member.id,
+      plan,
+      dates,
+      amountPaise: planPaise,
+      planPaise,
+      amountReason: undefined,
+      ip: input.ip,
+    });
+  }
+
+  async loadBillableMember(db: FeeDb, gymId: string, memberId: string): Promise<{ id: string; status: string }> {
+    const member = await db.gymMember.findFirst({
       where: { id: memberId, gymId, role: 'MEMBER' },
       select: { id: true, status: true },
     });
@@ -57,90 +137,77 @@ export class FeesService {
         'Fees can only be assigned to active or invited members. Pending requests must be approved first, and removed members get no new cycles.',
       );
     }
+    return member;
+  }
 
-    const plan = await this.prisma.membershipPlan.findFirst({
-      where: { id: dto.planId, gymId },
+  async loadAssignablePlan(db: FeeDb, gymId: string, planId: string): Promise<AssignablePlan> {
+    const plan = await db.membershipPlan.findFirst({
+      where: { id: planId, gymId },
       select: { id: true, name: true, durationDays: true, price: true, isActive: true },
     });
     if (!plan) throw planNotFound();
     if (!plan.isActive) throw conflict('PLAN_INACTIVE', 'This plan is no longer active.');
+    return plan;
+  }
 
-    const today = istDateString();
-    if (dto.startDate < addDays(today, -START_BACKDATE_DAYS) || dto.startDate > addDays(today, START_AHEAD_DAYS)) {
-      throw fieldError(
-        'startDate',
-        `The start date must be between ${START_BACKDATE_DAYS} days ago and ${START_AHEAD_DAYS} days from now.`,
-      );
-    }
-    const periodStart = dto.startDate;
-    const periodEnd = addDays(periodStart, plan.durationDays - 1);
-
-    const dueDate = dto.dueDate ?? periodStart;
-    if (dueDate < addDays(periodStart, -DUE_BEFORE_START_DAYS) || dueDate > periodEnd) {
-      throw fieldError(
-        'dueDate',
-        `The due date must be between ${DUE_BEFORE_START_DAYS} days before the start and the last day of the cycle.`,
-      );
-    }
-
-    const planPaise = toPaise(plan.price);
-    const amountPaise = dto.amount ?? planPaise;
-    if (amountPaise !== planPaise && !dto.amountReason) {
-      throw fieldError('amountReason', 'Give a reason when the amount differs from the plan price.');
-    }
-
-    // No overlapping cycles for the same member. Waived cycles do not count, so a mistaken cycle can be waived and re-assigned.
-    const overlap = await this.prisma.memberFee.findFirst({
+  // No overlapping cycles for the same member. Waived cycles do not count, so a mistaken cycle can be waived and re-assigned.
+  async assertNoOverlap(
+    db: FeeDb,
+    gymMemberId: string,
+    dates: Pick<CycleDates, 'periodStart' | 'periodEnd'>,
+  ): Promise<void> {
+    const overlap = await db.memberFee.findFirst({
       where: {
-        gymMemberId: member.id,
+        gymMemberId,
         status: { in: ['PENDING', 'PARTIAL', 'PAID', 'OVERDUE'] },
-        periodStart: { lte: fromDateOnly(periodEnd) },
-        periodEnd: { gte: fromDateOnly(periodStart) },
+        periodStart: { lte: fromDateOnly(dates.periodEnd) },
+        periodEnd: { gte: fromDateOnly(dates.periodStart) },
       },
       select: { id: true },
     });
     if (overlap) {
       throw conflict('FEE_PERIOD_OVERLAP', 'This member already has a fee that covers some of these days.');
     }
+  }
 
-    const feeId = await this.prisma.$transaction(async (tx) => {
-      const fee = await tx.memberFee.create({
-        data: {
-          gymId,
-          gymMemberId: member.id,
-          planId: plan.id,
-          periodStart: fromDateOnly(periodStart),
-          periodEnd: fromDateOnly(periodEnd),
-          dueDate: fromDateOnly(dueDate),
-          amount: fromPaise(amountPaise),
-          amountPaid: 0,
-          status: 'PENDING',
-        },
-        select: { id: true },
-      });
-      await tx.auditLog.create({
-        data: {
-          actorId: ownerId,
-          gymId,
-          action: 'fee.assigned',
-          entityType: 'member_fee',
-          entityId: fee.id,
-          metadata: {
-            planId: plan.id,
-            planName: plan.name,
-            amount: fromPaise(amountPaise),
-            planPrice: fromPaise(planPaise),
-            reason: amountPaise !== planPaise ? (dto.amountReason ?? null) : null, // discount reasons live here: there is no column
-            periodStart,
-            periodEnd,
-            dueDate,
-          },
-          ip: ip ?? null,
-        },
-      });
-      return fee.id;
+  // The fee row and its audit entry. Must be given a transaction client; never opens one itself.
+  async writeFeeCycle(tx: FeeDb, input: FeeCycleWrite): Promise<string> {
+    const { ownerId, gymId, plan, dates, amountPaise, planPaise } = input;
+    const fee = await tx.memberFee.create({
+      data: {
+        gymId,
+        gymMemberId: input.gymMemberId,
+        planId: plan.id,
+        periodStart: fromDateOnly(dates.periodStart),
+        periodEnd: fromDateOnly(dates.periodEnd),
+        dueDate: fromDateOnly(dates.dueDate),
+        amount: fromPaise(amountPaise),
+        amountPaid: 0,
+        status: 'PENDING',
+      },
+      select: { id: true },
     });
-    return loadFeeDetail(this.prisma, gymId, feeId, today);
+    await tx.auditLog.create({
+      data: {
+        actorId: ownerId,
+        gymId,
+        action: 'fee.assigned',
+        entityType: 'member_fee',
+        entityId: fee.id,
+        metadata: {
+          planId: plan.id,
+          planName: plan.name,
+          amount: fromPaise(amountPaise),
+          planPrice: fromPaise(planPaise),
+          reason: amountPaise !== planPaise ? (input.amountReason ?? null) : null, // discount reasons live here: there is no column
+          periodStart: dates.periodStart,
+          periodEnd: dates.periodEnd,
+          dueDate: dates.dueDate,
+        },
+        ip: input.ip ?? null,
+      },
+    });
+    return fee.id;
   }
 
   async list(
