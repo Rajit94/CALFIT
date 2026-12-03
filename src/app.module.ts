@@ -6,7 +6,9 @@ import { AppService } from './app.service.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
 import { createValidationPipe } from './common/validation/validation-pipe.js';
 import { AuthModule } from './auth/auth.module.js';
+import { BroadcastsModule } from './broadcasts/broadcasts.module.js';
 import { CheckInsModule } from './check-ins/check-ins.module.js';
+import { DashboardModule } from './dashboard/dashboard.module.js';
 import { GymsModule } from './gyms/gyms.module.js';
 import { FeesModule } from './fees/fees.module.js';
 import { MemberImportsModule } from './member-imports/member-imports.module.js';
@@ -32,6 +34,8 @@ import { TrainersModule } from './trainers/trainers.module.js';
     CheckInsModule,
     TrainersModule,
     PlansModule,
+    DashboardModule,
+    BroadcastsModule,
   ],
   controllers: [AppController],
   providers: [
