@@ -10,11 +10,13 @@ import { CheckInsModule } from './check-ins/check-ins.module.js';
 import { GymsModule } from './gyms/gyms.module.js';
 import { FeesModule } from './fees/fees.module.js';
 import { MemberImportsModule } from './member-imports/member-imports.module.js';
+import { PlansModule } from './plans/plans.module.js';
 import { MembersModule } from './members/members.module.js';
 import { UsersModule } from './users/users.module.js';
 import { envSchema } from './config/env.schema.js';
 import { HealthModule } from './health/health.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { TrainersModule } from './trainers/trainers.module.js';
 
 @Module({
   imports: [
@@ -28,6 +30,8 @@ import { PrismaModule } from './prisma/prisma.module.js';
     FeesModule,
     MemberImportsModule,
     CheckInsModule,
+    TrainersModule,
+    PlansModule,
   ],
   controllers: [AppController],
   providers: [
