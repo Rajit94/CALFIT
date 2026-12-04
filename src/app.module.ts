@@ -10,6 +10,7 @@ import { BroadcastsModule } from './broadcasts/broadcasts.module.js';
 import { CheckInsModule } from './check-ins/check-ins.module.js';
 import { DashboardModule } from './dashboard/dashboard.module.js';
 import { GymsModule } from './gyms/gyms.module.js';
+import { FeeRemindersModule } from './fee-reminders/fee-reminders.module.js';
 import { FeesModule } from './fees/fees.module.js';
 import { MemberImportsModule } from './member-imports/member-imports.module.js';
 import { PlansModule } from './plans/plans.module.js';
@@ -36,6 +37,7 @@ import { TrainersModule } from './trainers/trainers.module.js';
     PlansModule,
     DashboardModule,
     BroadcastsModule,
+    FeeRemindersModule,
   ],
   controllers: [AppController],
   providers: [
