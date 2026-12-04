@@ -24,6 +24,10 @@ export function configureE2eEnvironment(): string {
     OTP_RESEND_COOLDOWN_SECONDS: '0',
     OTP_MAX_SENDS_PER_PHONE_PER_HOUR: '6',
     OTP_MAX_SENDS_PER_IP_PER_HOUR: '500',
+    // Fixed so e2e runs never depend on the developer's .env: the console sender never contacts anyone,
+    // and the scheduled reminder job never starts during tests.
+    WHATSAPP_PROVIDER: 'console',
+    FEE_REMINDERS_JOB_ENABLED: 'false',
   });
   return database;
 }

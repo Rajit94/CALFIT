@@ -29,18 +29,31 @@ const envObjectSchema = z
     OTP_RESEND_COOLDOWN_SECONDS: intWithDefault(30, 0, 600),
     OTP_MAX_SENDS_PER_PHONE_PER_HOUR: intWithDefault(5, 1, 50),
     OTP_MAX_SENDS_PER_IP_PER_HOUR: intWithDefault(20, 1, 500),
+
+    // --- WhatsApp ---
+    // disabled: nothing is ever sent. console: development and tests only; logs one masked line instead of sending.
+    // Real providers are added here when one is chosen.
+    WHATSAPP_PROVIDER: z.enum(['disabled', 'console']).default('disabled'),
+    // Turns the scheduled fee reminder job on. Only the exact lowercase words true or false are accepted,
+    // because a loose conversion would read the text "false" as true.
+    FEE_REMINDERS_JOB_ENABLED: z
+      .enum(['true', 'false'], { message: 'FEE_REMINDERS_JOB_ENABLED must be true or false' })
+      .default('false')
+      .transform((v) => v === 'true'),
   })
   .refine((env) => !(env.NODE_ENV === 'production' && env.OTP_DEV_FIXED_CODE !== undefined), {
     message: 'OTP_DEV_FIXED_CODE must not be set when NODE_ENV=production',
     path: ['OTP_DEV_FIXED_CODE'],
   });
 
-export const envSchema = envObjectSchema.refine(
-  (env) => !(env.NODE_ENV === 'production' && env.OTP_PROVIDER === 'console'),
-  {
+export const envSchema = envObjectSchema
+  .refine((env) => !(env.NODE_ENV === 'production' && env.OTP_PROVIDER === 'console'), {
     message: 'OTP_PROVIDER=console is for development only; configure a real SMS provider for production',
     path: ['OTP_PROVIDER'],
-  },
-);
+  })
+  .refine((env) => !(env.NODE_ENV === 'production' && env.WHATSAPP_PROVIDER === 'console'), {
+    message: 'WHATSAPP_PROVIDER=console is for development only; use disabled or a real WhatsApp provider in production',
+    path: ['WHATSAPP_PROVIDER'],
+  });
 
 export type Env = z.infer<typeof envSchema>;
