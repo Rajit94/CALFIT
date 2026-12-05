@@ -12,7 +12,7 @@ import type { ReminderScheduleSettings } from './reminder-schedule.js';
 // Decides which fees of one gym get a reminder on one IST day, and counts why every other fee that is due a
 // reminder today does not. Pure: no database, clock or logging. Step 5's queueing and Step 8's preview both
 // use it. It only proposes: the database still has the final say (unique dedupe key, unique membership-day
-// slot, conditional allowance reservation under the gym row lock).
+// slot, conditional allowance reservation under the reminder lock).
 
 export interface ReminderPlanFee {
   fee: ReminderFeeState & { id: string };

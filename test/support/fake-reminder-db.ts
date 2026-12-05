@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { makeGymDb } from './fake-gym-db.js';
+import { FakeUniqueError, makeGymDb } from './fake-gym-db.js';
 import type { Row } from './fake-gym-db.js';
 
-// The gym fake plus reminder settings, monthly message usage, readable audit rows and the reminder lock, for the
-// fee reminder unit tests. Transactions run one at a time and roll every table back when the callback throws.
+// The gym fake plus reminder settings, monthly message usage, fees, message logs, readable audit rows, the reminder
+// lock and the allowance reservation, for the fee reminder unit tests. Transactions run one at a time and roll every
+// table back when the callback throws. Raw SQL the fake does not know, and query shapes it does not expect, throw
+// instead of quietly succeeding, so a change in the real queries cannot pass unnoticed.
 
 export const SETTINGS_DEFAULTS = {
   whatsappEnabled: false,
@@ -21,8 +23,17 @@ const pick = (row: Row | undefined, select?: Row): Row | null =>
 
 export function makeReminderDb() {
   const gym = makeGymDb();
-  const state = { ...gym.state, usage: [] as Row[] };
-  const control = { rawCalls: [] as string[], failAuditAction: null as string | null };
+  const state = { ...gym.state, usage: [] as Row[], fees: [] as Row[], logs: [] as Row[] };
+  const control = {
+    rawCalls: [] as string[],
+    failAuditAction: null as string | null,
+    beforeReserve: null as (() => void) | null, // runs just before the allowance reservation
+  };
+  const expectKeys = (what: string, obj: Row, allowed: string[]): void => {
+    const extra = Object.keys(obj).filter((k) => !allowed.includes(k));
+    if (extra.length) throw new Error(`fake-reminder-db: unexpected ${what} key(s) ${extra.join(', ')}`);
+  };
+  const sameDay = (a: unknown, b: unknown): boolean => a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
 
   const models = {
     ...gym.models,
@@ -55,10 +66,109 @@ export function makeReminderDb() {
         if (control.failAuditAction && args.data.action === control.failAuditAction) throw new Error('audit insert failed');
         return gym.models.auditLog.create(args as never);
       },
+      // The queue's "done today" check: gymId, action and a createdAt window.
+      findFirst: async ({ where }: Row) => {
+        expectKeys('auditLog.findFirst where', where, ['gymId', 'action', 'createdAt']);
+        const row = state.audits.find(
+          (a) =>
+            a.gymId === where.gymId &&
+            a.action === where.action &&
+            a.createdAt.getTime() >= where.createdAt.gte.getTime() &&
+            a.createdAt.getTime() < where.createdAt.lt.getTime(),
+        );
+        return row ? { id: row.id } : null;
+      },
     },
-    $queryRaw: async (strings: TemplateStringsArray) => {
-      control.rawCalls.push(strings.join('?'));
-      return [];
+    // The queue's fee query: unpaid stored statuses, due dates, active MEMBER memberships, with the member's account.
+    memberFee: {
+      findMany: async ({ where, orderBy }: Row) => {
+        expectKeys('memberFee.findMany where', where, ['gymId', 'status', 'dueDate', 'gymMember']);
+        const rows = state.fees.filter((f) => {
+          const member = state.members.find((m) => m.id === f.gymMemberId);
+          return (
+            f.gymId === where.gymId &&
+            where.status.in.includes(f.status) &&
+            where.dueDate.in.some((d: Date) => sameDay(d, f.dueDate)) &&
+            member?.role === where.gymMember.role &&
+            member?.status === where.gymMember.status
+          );
+        });
+        if (orderBy?.id === 'asc') rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        return rows.map((f) => {
+          const m = state.members.find((x) => x.id === f.gymMemberId);
+          if (!m) throw new Error('fake-reminder-db: fee without a membership');
+          const u = state.users.find((x) => x.id === m.userId);
+          return {
+            id: f.id,
+            status: f.status,
+            amount: f.amount,
+            amountPaid: f.amountPaid,
+            dueDate: f.dueDate,
+            gymMember: {
+              id: m.id,
+              role: m.role,
+              status: m.status,
+              whatsappConsent: m.whatsappConsent,
+              userId: m.userId,
+              user: u
+                ? { status: u.status, deletedAt: u.deletedAt, phone: u.phone, phoneVerifiedAt: u.phoneVerifiedAt, dateOfBirth: u.dateOfBirth }
+                : null,
+            },
+          };
+        });
+      },
+    },
+    whatsAppMessageLog: {
+      // Either existing dedupe keys for some fees, or memberships whose slot on a date is used.
+      findMany: async ({ where }: Row) => {
+        if ('memberFeeId' in where) {
+          expectKeys('whatsAppMessageLog.findMany where', where, ['memberFeeId', 'dedupeKey']);
+          return state.logs
+            .filter((l) => where.memberFeeId.in.includes(l.memberFeeId) && l.dedupeKey !== null)
+            .map((l) => ({ dedupeKey: l.dedupeKey }));
+        }
+        expectKeys('whatsAppMessageLog.findMany where', where, ['gymMemberId', 'reminderDate']);
+        return state.logs
+          .filter((l) => where.gymMemberId.in.includes(l.gymMemberId) && sameDay(l.reminderDate, where.reminderDate))
+          .map((l) => ({ gymMemberId: l.gymMemberId }));
+      },
+      // All or nothing, with both unique indexes: dedupeKey, and (gymMemberId, reminderDate).
+      createMany: async ({ data }: Row) => {
+        const taken = [...state.logs];
+        for (const row of data) {
+          const clash = taken.some(
+            (l) =>
+              (row.dedupeKey != null && l.dedupeKey === row.dedupeKey) ||
+              (row.gymMemberId != null && row.reminderDate != null && l.gymMemberId === row.gymMemberId && sameDay(l.reminderDate, row.reminderDate)),
+          );
+          if (clash) throw new FakeUniqueError();
+          taken.push(row);
+        }
+        for (const row of data) {
+          state.logs.push({ id: randomUUID(), providerMessageId: null, errorCode: null, errorMessage: null, sentAt: null, failedAt: null, ...row });
+        }
+        return { count: data.length };
+      },
+    },
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join('?');
+      control.rawCalls.push(sql);
+      if (sql.includes('FROM "gym_reminder_settings"') && sql.includes('FOR UPDATE')) return [];
+      // The conditional allowance reservation: INSERT ... ON CONFLICT DO UPDATE ... WHERE sentCount + n <= limit.
+      if (sql.includes('INSERT INTO "gym_message_usage"')) {
+        control.beforeReserve?.();
+        const [gymId, period, count, limit] = [String(values[0]), String(values[1]), Number(values[2]), Number(values[3])];
+        const row = state.usage.find((u) => u.gymId === gymId && u.period === period);
+        if (!row) {
+          state.usage.push({ id: randomUUID(), gymId, period, sentCount: count, failedCount: 0, updatedAt: new Date() });
+          return [{ sentCount: count }];
+        }
+        if (row.sentCount + count > limit) return [];
+        row.sentCount += count;
+        row.updatedAt = new Date();
+        return [{ sentCount: row.sentCount }];
+      }
+      throw new Error(`fake-reminder-db: unexpected $queryRaw: ${sql}`);
     },
     // Emulates the reminder lock's create-if-missing statement (INSERT ... ON CONFLICT ("gymId") DO NOTHING).
     $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -70,15 +180,15 @@ export function makeReminderDb() {
         state.settings.push({ id: randomUUID(), gymId, ...SETTINGS_DEFAULTS, updatedAt: new Date() });
         return 1;
       }
-      return 0;
+      throw new Error(`fake-reminder-db: unexpected $executeRaw: ${sql}`);
     },
   };
 
-  const tables = (): Row[][] => [state.gyms, state.members, state.subs, state.settings, state.audits, state.usage];
+  const tables = (): Row[][] => [state.gyms, state.members, state.subs, state.settings, state.audits, state.usage, state.fees, state.logs];
   let queue: Promise<unknown> = Promise.resolve();
   const prisma = {
     ...models,
-    $transaction: (fn: (tx: typeof models) => Promise<unknown>) => {
+    $transaction: (fn: (tx: typeof models) => Promise<unknown>, _options?: Row) => {
       const run = async () => {
         const saved = tables().map((rows) => ({ rows, items: rows.map((row) => ({ row, copy: { ...row } })) }));
         try {
@@ -110,6 +220,20 @@ export function makeReminderDb() {
     usage: (over: Row): Row => {
       const row: Row = { id: randomUUID(), sentCount: 0, failedCount: 0, updatedAt: new Date(), ...over };
       state.usage.push(row);
+      return row;
+    },
+    // dueDate as YYYY-MM-DD. Amounts in rupees, as Prisma returns Decimal columns (toPaise accepts numbers).
+    fee: (over: Row & { gymId: string; gymMemberId: string; dueDate: string }): Row => {
+      const row: Row = {
+        id: randomUUID(), planId: null, amount: 1000, amountPaid: 0, status: 'PENDING', paidAt: null, ...over,
+        dueDate: new Date(`${over.dueDate}T00:00:00.000Z`),
+      };
+      state.fees.push(row);
+      return row;
+    },
+    log: (over: Row): Row => {
+      const row: Row = { id: randomUUID(), dedupeKey: null, reminderDate: null, gymMemberId: null, memberFeeId: null, ...over };
+      state.logs.push(row);
       return row;
     },
   };

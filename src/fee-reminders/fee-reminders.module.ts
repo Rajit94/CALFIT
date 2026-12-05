@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { GymsModule } from '../gyms/gyms.module.js';
 import { WhatsAppModule } from '../whatsapp/whatsapp.module.js';
 import { ReminderAvailabilityService } from './reminder-availability.service.js';
+import { ReminderQueueService } from './reminder-queue.service.js';
 import { ReminderSettingsController } from './reminder-settings.controller.js';
 import { ReminderSettingsService } from './reminder-settings.service.js';
 
@@ -10,6 +11,7 @@ import { ReminderSettingsService } from './reminder-settings.service.js';
 @Module({
   imports: [GymsModule, WhatsAppModule],
   controllers: [ReminderSettingsController],
-  providers: [ReminderAvailabilityService, ReminderSettingsService],
+  providers: [ReminderAvailabilityService, ReminderSettingsService, ReminderQueueService],
+  exports: [ReminderQueueService],
 })
 export class FeeRemindersModule {}
