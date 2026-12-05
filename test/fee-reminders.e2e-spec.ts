@@ -1,12 +1,15 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { addDays } from '../src/common/date-only.js';
 import { istDateString } from '../src/common/profile/age.js';
 import type { FeeReminderType } from '../src/fee-reminders/reminder-constants.js';
+import type { ReminderTemplate } from '../src/fee-reminders/reminder-availability.service.js';
 import type { QueueResult, ReminderQueueService } from '../src/fee-reminders/reminder-queue.service.js';
+import type { ReminderSendService } from '../src/fee-reminders/reminder-send.service.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
+import type { WhatsAppSender } from '../src/whatsapp/whatsapp-sender.js';
 import { ALLOWED_TEST_DATABASES } from './support/e2e-env.js';
 
 // WhatsApp fee reminders. Every test that needs approved templates lives in this one suite (see the guard below).
@@ -719,5 +722,240 @@ describe('queueing reminders', () => {
     expect(await queue(gymId)).toEqual({ status: 'NOTHING_QUEUED', skipped: { GYM_NOT_ALLOWED: 1 } });
 
     expect([await logs(gymId), await summaries(gymId), await sentCount(gymId)]).toEqual([[], [], null]);
+  });
+
+  // ---------------------------------------------------------------- sending (Step 6)
+
+  describe('sending queued reminders', () => {
+    let sendService: ReminderSendService;
+    let sender: WhatsAppSender;
+    let sendTemplates: Record<FeeReminderType, ReminderTemplate>;
+    const instant = async () => undefined;
+
+    beforeAll(async () => {
+      const { ReminderSendService: SendServiceClass } = await import('../src/fee-reminders/reminder-send.service.js');
+      const { WhatsAppSender: SenderClass } = await import('../src/whatsapp/whatsapp-sender.js');
+      const { ReminderAvailabilityService: AvailabilityClass } = await import('../src/fee-reminders/reminder-availability.service.js');
+      sendService = app.get(SendServiceClass);
+      sender = app.get(SenderClass);
+      const availability = await app.get(AvailabilityClass).check();
+      if (!availability.available) throw new Error(`reminders unavailable: ${availability.reason}`);
+      sendTemplates = availability.templates;
+      for (const type of REMINDER_TYPES) expect(sendTemplates[type].id).toBe(templates[type].id);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const send = (gymId: string, now: Date = NOW) => sendService.sendForGym(gymId, { now, templates: sendTemplates, sleep: instant });
+
+    // sentCount counts SENT and unknown-outcome messages (and anything still QUEUED or SENDING); failedCount counts
+    // provider failures, known or unknown. Cancelled messages count in neither.
+    async function expectUsageMatchesLogs(gymId: string) {
+      const rows = await logs(gymId);
+      const isCancelled = (code: string | null) => (code ?? '').startsWith('CANCELLED_');
+      const used = rows.filter((r) => r.status !== 'FAILED' || r.errorCode === 'UNKNOWN_OUTCOME').length;
+      const failed = rows.filter((r) => r.status === 'FAILED' && !isCancelled(r.errorCode)).length;
+      const usage = await prisma.gymMessageUsage.findUnique({ where: { gymId_period: { gymId, period: today.slice(0, 7) } } });
+      expect([usage?.sentCount, usage?.failedCount]).toEqual([used, failed]);
+      expect(rows.filter((r) => r.status === 'QUEUED' || r.status === 'SENDING')).toEqual([]);
+    }
+
+    it('sends every queued reminder once through the configured sender, with the template values in order', async () => {
+      const { owner, gym, gymId } = await enabledGym('s1');
+      const a = await member(owner, gym, 's1a');
+      const b = await member(owner, gym, 's1b');
+      await feeFor(gymId, a.membershipId, today);
+      await feeFor(gymId, b.membershipId, today, { amountPaid: 250, status: 'PARTIAL' });
+      expect(await queue(gymId)).toMatchObject({ status: 'QUEUED', queued: 2 });
+      const spy = vi.spyOn(sender, 'send');
+
+      expect(await send(gymId)).toEqual({ sent: 2, failed: 0, unknown: 0, cancelled: {} });
+      const messages = spy.mock.calls.map(([message]) => message);
+      expect(messages.map((m) => m.to).sort()).toEqual([a.person.phone, b.person.phone].sort());
+      const toB = messages.find((m) => m.to === b.person.phone);
+      expect(toB).toMatchObject({ templateName: sendTemplates.FEE_REMINDER_DUE.name, language: 'en' });
+      expect(toB?.parameters.slice(0, 3)).toEqual(['User s1b', gym.name, 'Rs 750.00']);
+      expect(toB?.parameters[3]).toMatch(/^\d{1,2} [A-Z][a-z]{2} \d{4}$/);
+
+      const rows = await logs(gymId);
+      expect(rows.map((r) => r.status)).toEqual(['SENT', 'SENT']);
+      for (const row of rows) {
+        expect(row.providerMessageId).toMatch(/^console-/);
+        expect(row.sentAt).toBeInstanceOf(Date);
+      }
+      await expectUsageMatchesLogs(gymId);
+      const sentSummaries = await prisma.auditLog.findMany({ where: { gymId, action: 'fee_reminders.sent' } });
+      expect(sentSummaries.map((x) => x.metadata)).toEqual([{ date: today, sent: 2, failed: 0, unknown: 0, cancelled: {} }]);
+      expect(JSON.stringify(sentSummaries)).not.toContain(a.person.phone);
+    });
+
+    it('cancels what changed through the API after queueing (consent withdrawn, fee paid) and returns the allowance', async () => {
+      const { owner, gym, gymId } = await enabledGym('s2');
+      const withdraws = await member(owner, gym, 's2a');
+      const pays = await member(owner, gym, 's2b');
+      const stays = await member(owner, gym, 's2c');
+      await feeFor(gymId, withdraws.membershipId, today);
+      const paid = await feeFor(gymId, pays.membershipId, today);
+      await feeFor(gymId, stays.membershipId, today);
+      expect(await queue(gymId)).toMatchObject({ queued: 3 });
+
+      const consent = await api('PUT', `/gyms/${gymId}/membership/whatsapp-consent`, {
+        token: withdraws.person.token,
+        body: { whatsappConsent: false },
+      });
+      expect(consent.status).toBe(200);
+      const payment = await api('POST', `/gyms/${gymId}/fees/${paid.id}/payments`, {
+        token: owner.token,
+        body: { amount: 1000, method: 'CASH' },
+      });
+      expect(payment.status).toBe(201);
+      const spy = vi.spyOn(sender, 'send');
+
+      expect(await send(gymId)).toEqual({ sent: 1, failed: 0, unknown: 0, cancelled: { NO_CONSENT: 1, FEE_NOT_DUE: 1 } });
+      expect(spy.mock.calls.map(([m]) => m.to)).toEqual([stays.person.phone]);
+      const codes = (await logs(gymId)).map((r) => r.errorCode).sort();
+      expect(codes).toEqual(['CANCELLED_FEE_NOT_DUE', 'CANCELLED_NO_CONSENT', null]);
+      expect(await sentCount(gymId)).toBe(1);
+      await expectUsageMatchesLogs(gymId);
+    });
+
+    it('records each provider outcome with its usage: retried success, rejection, unknown and an exception', async () => {
+      const { owner, gym, gymId } = await enabledGym('s3');
+      const people = [];
+      for (const label of ['s3a', 's3b', 's3c', 's3d']) {
+        const m = await member(owner, gym, label);
+        await feeFor(gymId, m.membershipId, today);
+        people.push(m);
+      }
+      const [retried, rejected, unknown, thrown] = people;
+      if (!retried || !rejected || !unknown || !thrown) throw new Error('four members expected');
+      expect(await queue(gymId)).toMatchObject({ queued: 4 });
+
+      const attempts = new Map<string, number>();
+      vi.spyOn(sender, 'send').mockImplementation(async (message) => {
+        attempts.set(message.to, (attempts.get(message.to) ?? 0) + 1);
+        if (message.to === retried.person.phone && attempts.get(message.to) === 1) {
+          return { outcome: 'REJECTED', errorCode: 'RATE_LIMITED', retryable: true };
+        }
+        if (message.to === rejected.person.phone) return { outcome: 'REJECTED', errorCode: 'INVALID_NUMBER', retryable: false };
+        if (message.to === unknown.person.phone) return { outcome: 'UNKNOWN', errorCode: 'TIMEOUT' };
+        if (message.to === thrown.person.phone) throw new Error('socket hang up');
+        return { outcome: 'ACCEPTED', providerMessageId: `e2e-${tag}-${message.to}` };
+      });
+
+      expect(await send(gymId)).toEqual({ sent: 1, failed: 1, unknown: 2, cancelled: {} });
+      expect(Object.fromEntries(attempts)).toEqual({
+        [retried.person.phone]: 2,
+        [rejected.person.phone]: 1,
+        [unknown.person.phone]: 1,
+        [thrown.person.phone]: 1,
+      });
+      const byMember = new Map((await logs(gymId)).map((r) => [r.gymMemberId, r]));
+      expect(byMember.get(retried.membershipId)).toMatchObject({ status: 'SENT', providerMessageId: `e2e-${tag}-${retried.person.phone}` });
+      expect(byMember.get(rejected.membershipId)).toMatchObject({ status: 'FAILED', errorCode: 'INVALID_NUMBER' });
+      expect(byMember.get(unknown.membershipId)).toMatchObject({ status: 'FAILED', errorCode: 'UNKNOWN_OUTCOME', errorMessage: 'TIMEOUT' });
+      expect(byMember.get(thrown.membershipId)).toMatchObject({ status: 'FAILED', errorCode: 'UNKNOWN_OUTCOME', errorMessage: 'SENDER_EXCEPTION' });
+      const usage = await prisma.gymMessageUsage.findUnique({ where: { gymId_period: { gymId, period: today.slice(0, 7) } } });
+      expect([usage?.sentCount, usage?.failedCount]).toEqual([3, 3]);
+      await expectUsageMatchesLogs(gymId);
+    });
+
+    it('sends each message exactly once when three runs for the same gym arrive at once', async () => {
+      const { owner, gym, gymId } = await enabledGym('s4');
+      const phones: string[] = [];
+      for (const label of ['s4a', 's4b', 's4c', 's4d']) {
+        const m = await member(owner, gym, label);
+        await feeFor(gymId, m.membershipId, today);
+        phones.push(m.person.phone);
+      }
+      expect(await queue(gymId)).toMatchObject({ queued: 4 });
+      const spy = vi.spyOn(sender, 'send');
+
+      const results = await Promise.all([send(gymId), send(gymId), send(gymId)]);
+      expect(results.reduce((n, r) => n + r.sent, 0)).toBe(4);
+      expect(results.every((r) => r.failed === 0 && r.unknown === 0 && Object.keys(r.cancelled).length === 0)).toBe(true);
+      expect(spy.mock.calls.map(([m]) => m.to).sort()).toEqual([...phones].sort());
+      expect((await logs(gymId)).map((r) => r.status)).toEqual(['SENT', 'SENT', 'SENT', 'SENT']);
+      await expectUsageMatchesLogs(gymId);
+    });
+
+    it('claims nothing more once the owner turns reminders off during a run', async () => {
+      const { owner, gym, gymId } = await enabledGym('s5');
+      for (const label of ['s5a', 's5b', 's5c']) await feeFor(gymId, (await member(owner, gym, label)).membershipId, today);
+      expect(await queue(gymId)).toMatchObject({ queued: 3 });
+
+      const original = sender.send.bind(sender);
+      let first = true;
+      const spy = vi.spyOn(sender, 'send').mockImplementation(async (message) => {
+        if (first) {
+          first = false;
+          // While the first message is with the provider (no lock held), the owner turns reminders off.
+          expect((await disable(owner.token, gymId)).status).toBe(200);
+        }
+        return original(message);
+      });
+
+      expect(await send(gymId)).toEqual({ sent: 1, failed: 0, unknown: 0, cancelled: { GYM_NOT_ENABLED: 2 } });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect((await logs(gymId)).map((r) => r.errorCode ?? r.status).sort()).toEqual([
+        'CANCELLED_GYM_NOT_ENABLED',
+        'CANCELLED_GYM_NOT_ENABLED',
+        'SENT',
+      ]);
+      await expectUsageMatchesLogs(gymId);
+    });
+
+    it('is not blocked by plan sending holding the membership row, and neither deadlocks', async () => {
+      const { owner, gym, gymId } = await enabledGym('s6');
+      const a = await member(owner, gym, 's6a');
+      await feeFor(gymId, a.membershipId, today);
+      expect(await queue(gymId)).toMatchObject({ queued: 1 });
+
+      const gate = latch<void>();
+      const ready = latch<number>();
+      // The same locks as plan sending: the membership row FOR UPDATE, then inserts that point at the gym.
+      // Settles to null on commit, or to the error; never rejects, so it is never unhandled.
+      const planSending = prisma
+        .$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT "id" FROM "gym_members" WHERE "id" = ${a.membershipId}::uuid FOR UPDATE`;
+            const [backend] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+            if (!backend) throw new Error('no backend pid');
+            ready.open(backend.pid);
+            await gate.opened;
+            await tx.memberFee.create({
+              data: {
+                gymId,
+                gymMemberId: a.membershipId,
+                periodStart: new Date(`${addDays(today, 60)}T00:00:00.000Z`),
+                periodEnd: new Date(`${addDays(today, 89)}T00:00:00.000Z`),
+                dueDate: new Date(`${addDays(today, 60)}T00:00:00.000Z`),
+                amount: 1,
+              },
+            });
+          },
+          { timeout: 20_000 },
+        )
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      let sent: unknown = null;
+      try {
+        await holderReady(ready.opened, planSending);
+        // Sending reads the membership and updates only its own message row: it does not wait for the holder.
+        sent = await send(gymId).then(
+          (result) => result,
+          (error: unknown) => ({ error }),
+        );
+      } finally {
+        gate.open();
+      }
+      expect(await planSending).toBeNull();
+      expect(sent).toEqual({ sent: 1, failed: 0, unknown: 0, cancelled: {} });
+      await expectUsageMatchesLogs(gymId);
+    });
   });
 });

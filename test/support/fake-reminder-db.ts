@@ -28,6 +28,7 @@ export function makeReminderDb() {
     rawCalls: [] as string[],
     failAuditAction: null as string | null,
     beforeReserve: null as (() => void) | null, // runs just before the allowance reservation
+    inTransaction: false, // true while a $transaction callback runs, so tests can prove no sending happens inside one
   };
   const expectKeys = (what: string, obj: Row, allowed: string[]): void => {
     const extra = Object.keys(obj).filter((k) => !allowed.includes(k));
@@ -60,6 +61,36 @@ export function makeReminderDb() {
     gymMessageUsage: {
       findUnique: async ({ where, select }: Row) =>
         pick(state.usage.find((u) => u.gymId === where.gymId_period.gymId && u.period === where.gymId_period.period), select),
+      // The sender's usage changes: increments only, refused below zero like the CHECK constraint.
+      updateMany: async ({ where, data }: Row) => {
+        expectKeys('gymMessageUsage.updateMany where', where, ['gymId', 'period']);
+        const row = state.usage.find((u) => u.gymId === where.gymId && u.period === where.period);
+        if (!row) return { count: 0 };
+        const sentCount = row.sentCount + (data.sentCount?.increment ?? 0);
+        const failedCount = row.failedCount + (data.failedCount?.increment ?? 0);
+        if (sentCount < 0 || failedCount < 0) throw new Error('violates check constraint "gym_message_usage_counts_non_negative"');
+        Object.assign(row, { sentCount, failedCount, updatedAt: new Date() });
+        return { count: 1 };
+      },
+    },
+    // The sender's reads of one membership (with its account) and one fee.
+    gymMember: {
+      ...gym.models.gymMember,
+      findUnique: async ({ where }: Row) => {
+        const m = state.members.find((x) => x.id === where.id);
+        if (!m) return null;
+        const u = state.users.find((x) => x.id === m.userId);
+        return {
+          gymId: m.gymId,
+          role: m.role,
+          status: m.status,
+          whatsappConsent: m.whatsappConsent,
+          userId: m.userId,
+          user: u
+            ? { status: u.status, deletedAt: u.deletedAt, phone: u.phone, phoneVerifiedAt: u.phoneVerifiedAt, dateOfBirth: u.dateOfBirth, name: u.name }
+            : null,
+        };
+      },
     },
     auditLog: {
       create: async (args: Row) => {
@@ -81,6 +112,7 @@ export function makeReminderDb() {
     },
     // The queue's fee query: unpaid stored statuses, due dates, active MEMBER memberships, with the member's account.
     memberFee: {
+      findUnique: async ({ where, select }: Row) => pick(state.fees.find((f) => f.id === where.id), select),
       findMany: async ({ where, orderBy }: Row) => {
         expectKeys('memberFee.findMany where', where, ['gymId', 'status', 'dueDate', 'gymMember']);
         const rows = state.fees.filter((f) => {
@@ -119,6 +151,31 @@ export function makeReminderDb() {
       },
     },
     whatsAppMessageLog: {
+      // The sender's claim: the oldest QUEUED fee reminder of a gym for a date.
+      findFirst: async ({ where, select }: Row) => {
+        expectKeys('whatsAppMessageLog.findFirst where', where, ['gymId', 'status', 'reminderDate', 'type']);
+        const rows = state.logs
+          .filter(
+            (l) =>
+              l.gymId === where.gymId &&
+              l.status === where.status &&
+              sameDay(l.reminderDate, where.reminderDate) &&
+              where.type.in.includes(l.type),
+          )
+          .sort((a, b) => a.queuedAt.getTime() - b.queuedAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        return pick(rows[0], select);
+      },
+      // Conditional status changes: by id and current status. providerMessageId is unique.
+      updateMany: async ({ where, data }: Row) => {
+        expectKeys('whatsAppMessageLog.updateMany where', where, ['id', 'status']);
+        const row = state.logs.find((l) => l.id === where.id && l.status === where.status);
+        if (!row) return { count: 0 };
+        if (data.providerMessageId && state.logs.some((l) => l !== row && l.providerMessageId === data.providerMessageId)) {
+          throw new FakeUniqueError();
+        }
+        Object.assign(row, data);
+        return { count: 1 };
+      },
       // Either existing dedupe keys for some fees, or memberships whose slot on a date is used.
       findMany: async ({ where }: Row) => {
         if ('memberFeeId' in where) {
@@ -190,6 +247,7 @@ export function makeReminderDb() {
     ...models,
     $transaction: (fn: (tx: typeof models) => Promise<unknown>, _options?: Row) => {
       const run = async () => {
+        control.inTransaction = true;
         const saved = tables().map((rows) => ({ rows, items: rows.map((row) => ({ row, copy: { ...row } })) }));
         try {
           return await fn(models);
@@ -202,6 +260,8 @@ export function makeReminderDb() {
             }
           }
           throw error;
+        } finally {
+          control.inTransaction = false;
         }
       };
       const result = queue.then(run, run);

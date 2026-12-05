@@ -3,6 +3,7 @@ import { GymsModule } from '../gyms/gyms.module.js';
 import { WhatsAppModule } from '../whatsapp/whatsapp.module.js';
 import { ReminderAvailabilityService } from './reminder-availability.service.js';
 import { ReminderQueueService } from './reminder-queue.service.js';
+import { ReminderSendService } from './reminder-send.service.js';
 import { ReminderSettingsController } from './reminder-settings.controller.js';
 import { ReminderSettingsService } from './reminder-settings.service.js';
 
@@ -11,7 +12,7 @@ import { ReminderSettingsService } from './reminder-settings.service.js';
 @Module({
   imports: [GymsModule, WhatsAppModule],
   controllers: [ReminderSettingsController],
-  providers: [ReminderAvailabilityService, ReminderSettingsService, ReminderQueueService],
-  exports: [ReminderQueueService],
+  providers: [ReminderAvailabilityService, ReminderSettingsService, ReminderQueueService, ReminderSendService],
+  exports: [ReminderQueueService, ReminderSendService],
 })
 export class FeeRemindersModule {}
