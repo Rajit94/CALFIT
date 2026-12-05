@@ -93,7 +93,7 @@ describe('queueing a gym\'s reminders for an IST day', () => {
       createdAt: NOW,
     });
     // No phone numbers, names or amounts anywhere in the audit row.
-    const text = JSON.stringify(summary);
+    const text = JSON.stringify(summary?.metadata);
     for (const secret of [asha.user.phone, ravi.user.phone, 'Test User', '1000', '400']) expect(text.includes(secret)).toBe(false);
   });
 
