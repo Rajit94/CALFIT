@@ -5,12 +5,14 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { ReminderAvailabilityService } from './reminder-availability.service.js';
 import type { RemindersUnavailableReason } from './reminder-constants.js';
 import { remindersUnavailable } from './reminder-errors.js';
+import { lockReminderSettings } from './reminder-lock.js';
 import type { UpdateReminderSettingsDto } from './reminder-settings.schemas.js';
 
 // The owner's WhatsApp fee reminder settings. Reads work in read-only and suspended gyms, and so does turning
-// reminders off; changing the schedule and turning reminders on need a writable gym. Every write holds the gym
-// row lock (as broadcasts and the reminder queue do), so a reminder run sees the settings wholly before or after a
-// change, and its audit row records exactly what changed: setting names and new values, never personal data.
+// reminders off; changing the schedule and turning reminders on need a writable gym. Every write holds the
+// reminder lock (the gym's settings row, see reminder-lock.ts; the reminder queue holds the same lock), so a
+// reminder run sees the settings wholly before or after a change, and its audit row records exactly what
+// changed: setting names and new values, never personal data.
 
 export interface ReminderSettings {
   whatsappEnabled: boolean;
@@ -47,7 +49,7 @@ const SETTINGS_SELECT = {
 } as const;
 
 // What the helpers below need; a transaction client fits it (the same pattern as StreakDb).
-export type ReminderSettingsDb = Pick<PrismaService, 'gymReminderSettings' | 'auditLog' | '$queryRaw'>;
+export type ReminderSettingsDb = Pick<PrismaService, 'gymReminderSettings' | 'auditLog' | '$queryRaw' | '$executeRaw'>;
 
 @Injectable()
 export class ReminderSettingsService {
@@ -65,11 +67,11 @@ export class ReminderSettingsService {
   async update(ownerId: string, gymId: string, dto: UpdateReminderSettingsDto, ip?: string | null): Promise<ReminderSettingsView> {
     this.access.assertWritable(await this.access.requireOwner(ownerId, gymId));
     await this.prisma.$transaction(async (tx) => {
-      await lockGym(tx, gymId);
+      await lockReminderSettings(tx, gymId); // creates the row with the defaults if it is missing
       const current = await currentSettings(tx, gymId);
       const changes = changedSettings(current, dto);
       if (Object.keys(changes).length === 0) return; // nothing changed: nothing written, nothing audited
-      await tx.gymReminderSettings.upsert({ where: { gymId }, create: { gymId, ...changes }, update: changes });
+      await tx.gymReminderSettings.update({ where: { gymId }, data: changes });
       await audit(tx, ownerId, gymId, 'reminder_settings.updated', { changes }, ip);
     });
     return this.view(gymId);
@@ -95,14 +97,10 @@ export class ReminderSettingsService {
 
   private async setEnabled(ownerId: string, gymId: string, enabled: boolean, ip?: string | null): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
-      await lockGym(tx, gymId);
+      await lockReminderSettings(tx, gymId); // creates the row with the defaults if it is missing
       const current = await currentSettings(tx, gymId);
       if (current.whatsappEnabled === enabled) return; // already so: nothing written, nothing audited
-      await tx.gymReminderSettings.upsert({
-        where: { gymId },
-        create: { gymId, whatsappEnabled: enabled },
-        update: { whatsappEnabled: enabled },
-      });
+      await tx.gymReminderSettings.update({ where: { gymId }, data: { whatsappEnabled: enabled } });
       await audit(tx, ownerId, gymId, enabled ? 'reminder_settings.enabled' : 'reminder_settings.disabled', {}, ip);
     });
   }
@@ -132,10 +130,6 @@ export class ReminderSettingsService {
       usage: { month, limit, used, failed: usage?.failedCount ?? 0, remaining: Math.max(0, limit - used) },
     };
   }
-}
-
-async function lockGym(tx: ReminderSettingsDb, gymId: string): Promise<void> {
-  await tx.$queryRaw`SELECT "id" FROM "gyms" WHERE "id" = ${gymId}::uuid FOR UPDATE`;
 }
 
 async function currentSettings(db: Pick<PrismaService, 'gymReminderSettings'>, gymId: string): Promise<ReminderSettings> {

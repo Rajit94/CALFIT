@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { makeGymDb } from './fake-gym-db.js';
 import type { Row } from './fake-gym-db.js';
 
-// The gym fake plus reminder settings, monthly message usage, readable audit rows and the gym row lock, for the
+// The gym fake plus reminder settings, monthly message usage, readable audit rows and the reminder lock, for the
 // fee reminder unit tests. Transactions run one at a time and roll every table back when the callback throws.
 
 export const SETTINGS_DEFAULTS = {
@@ -33,6 +33,11 @@ export function makeReminderDb() {
     gymReminderSettings: {
       ...gym.models.gymReminderSettings,
       findUnique: async ({ where, select }: Row) => pick(state.settings.find((s) => s.gymId === where.gymId), select),
+      update: async ({ where, data }: Row) => {
+        const row = state.settings.find((s) => s.gymId === where.gymId);
+        if (!row) throw new Error('Record to update not found');
+        return Object.assign(row, data, { updatedAt: new Date() });
+      },
       upsert: async ({ where, create, update }: Row) => {
         const row = state.settings.find((s) => s.gymId === where.gymId);
         if (row) return Object.assign(row, update, { updatedAt: new Date() });
@@ -54,6 +59,18 @@ export function makeReminderDb() {
     $queryRaw: async (strings: TemplateStringsArray) => {
       control.rawCalls.push(strings.join('?'));
       return [];
+    },
+    // Emulates the reminder lock's create-if-missing statement (INSERT ... ON CONFLICT ("gymId") DO NOTHING).
+    $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join('?');
+      control.rawCalls.push(sql);
+      if (sql.includes('INSERT INTO "gym_reminder_settings"')) {
+        const gymId = values[0];
+        if (state.settings.some((s) => s.gymId === gymId)) return 0;
+        state.settings.push({ id: randomUUID(), gymId, ...SETTINGS_DEFAULTS, updatedAt: new Date() });
+        return 1;
+      }
+      return 0;
     },
   };
 

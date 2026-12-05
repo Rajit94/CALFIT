@@ -271,6 +271,30 @@ describe('reminder settings', () => {
   });
 });
 
+describe('the reminder lock (settings row)', () => {
+  it('creates a missing settings row with the defaults on the first change', async () => {
+    const { owner, gymId } = await ownerWithGym('x');
+    await prisma.gymReminderSettings.delete({ where: { gymId } });
+    expect((await getSettings(owner.token, gymId)).json).toMatchObject(DEFAULT_SCHEDULE); // defaults while missing
+    const res = await patchSettings(owner.token, gymId, { remindBeforeDays: 2 });
+    expect(res.status).toBe(200);
+    expect(await prisma.gymReminderSettings.findUniqueOrThrow({ where: { gymId } })).toMatchObject({
+      ...DEFAULT_SCHEDULE, remindBeforeDays: 2, sendReceipts: true,
+    });
+    expect((await reminderAudits(gymId)).map((a) => a.metadata)).toEqual([{ changes: { remindBeforeDays: 2 } }]);
+  });
+
+  it('runs simultaneous changes one at a time: the same change from five requests is written and audited once', async () => {
+    const { owner, gymId } = await ownerWithGym('c');
+    const results = await Promise.all(Array.from({ length: 5 }, () => patchSettings(owner.token, gymId, { remindBeforeDays: 2 })));
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200, 200, 200]);
+    // Under the lock, the first request changes 3 to 2 and the other four then read 2 and change nothing.
+    // Without it, several requests could read 3 at the same time and each audit the change.
+    expect((await reminderAudits(gymId)).map((a) => a.metadata)).toEqual([{ changes: { remindBeforeDays: 2 } }]);
+    expect((await prisma.gymReminderSettings.findUniqueOrThrow({ where: { gymId } })).remindBeforeDays).toBe(2);
+  });
+});
+
 // These tests add and remove approved templates, so they run one after another (Vitest runs the tests of one file
 // in order) and leave none behind.
 describe('turning reminders on and off', () => {
@@ -339,5 +363,14 @@ describe('turning reminders on and off', () => {
     expect((await reminderAudits(gymId)).map((a) => a.action)).toEqual([
       'reminder_settings.enabled', 'reminder_settings.disabled', 'reminder_settings.enabled', 'reminder_settings.disabled',
     ]);
+  });
+
+  it('enables and disables exactly once when the same request arrives five times at once', async () => {
+    const { owner, gymId } = await ownerWithGym('s');
+    const on = await Promise.all(Array.from({ length: 5 }, () => enable(owner.token, gymId)));
+    expect(on.map((r) => [r.status, r.json.whatsappEnabled])).toEqual(Array.from({ length: 5 }, () => [200, true]));
+    const off = await Promise.all(Array.from({ length: 5 }, () => disable(owner.token, gymId)));
+    expect(off.map((r) => [r.status, r.json.whatsappEnabled])).toEqual(Array.from({ length: 5 }, () => [200, false]));
+    expect((await reminderAudits(gymId)).map((a) => a.action)).toEqual(['reminder_settings.enabled', 'reminder_settings.disabled']);
   });
 });

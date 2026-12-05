@@ -97,7 +97,24 @@ describe('changing the schedule', () => {
         metadata: { changes: { remindBeforeDays: 1, maxOverdueReminders: 5 } }, ip: '10.0.0.1',
       },
     ]);
-    expect(db.control.rawCalls.some((c) => c.includes('FROM "gyms"') && c.includes('FOR UPDATE'))).toBe(true);
+    expect(db.control.rawCalls.some((c) => c.includes('FROM "gym_reminder_settings"') && c.includes('FOR UPDATE'))).toBe(true);
+  });
+
+  it('locks the reminder settings row, creating it first if needed, and never the gyms row', async () => {
+    const { db, gym, owner, service, settings } = setup();
+    db.state.settings.splice(db.state.settings.indexOf(settings), 1);
+    await service.update(owner.id, gym.id, { remindBeforeDays: 2 });
+    await service.enable(owner.id, gym.id);
+    await service.disable(owner.id, gym.id);
+    const calls = db.control.rawCalls;
+    expect(calls.filter((c) => c.includes('INSERT INTO "gym_reminder_settings"') && c.includes('ON CONFLICT'))).toHaveLength(3);
+    expect(calls.filter((c) => c.includes('FROM "gym_reminder_settings"') && c.includes('FOR UPDATE'))).toHaveLength(3);
+    expect(calls.some((c) => c.includes('"gyms"'))).toBe(false);
+    // Create-if-missing comes before the lock, every time.
+    for (let i = 0; i < calls.length; i += 2) {
+      expect([calls[i]?.includes('INSERT INTO'), calls[i + 1]?.includes('FOR UPDATE')]).toEqual([true, true]);
+    }
+    expect(db.state.settings.filter((s) => s.gymId === gym.id)).toHaveLength(1);
   });
 
   it('writes and audits nothing when nothing changes', async () => {
