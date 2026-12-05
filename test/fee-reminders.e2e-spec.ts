@@ -1169,4 +1169,143 @@ describe('queueing reminders', () => {
       expect((await logs(gymId)).map((r) => r.status)).toEqual(['SENT']);
     });
   });
+
+  // ---------------------------------------------------------------- history and preview (Step 8)
+
+  describe('history and preview', () => {
+    let sendService: ReminderSendService;
+    let sender: WhatsAppSender;
+    let sendTemplates: Record<FeeReminderType, ReminderTemplate>;
+    const history = (token: string, gymId: string, query = '') => api('GET', `/gyms/${gymId}/reminders/history${query}`, { token });
+    const preview = (token: string, gymId: string) => api('GET', `/gyms/${gymId}/reminders/preview`, { token });
+
+    beforeAll(async () => {
+      const { ReminderSendService: SendServiceClass } = await import('../src/fee-reminders/reminder-send.service.js');
+      const { WhatsAppSender: SenderClass } = await import('../src/whatsapp/whatsapp-sender.js');
+      const { ReminderAvailabilityService: AvailabilityClass } = await import('../src/fee-reminders/reminder-availability.service.js');
+      sendService = app.get(SendServiceClass);
+      sender = app.get(SenderClass);
+      const availability = await app.get(AvailabilityClass).check();
+      if (!availability.available) throw new Error(`reminders unavailable: ${availability.reason}`);
+      sendTemplates = availability.templates;
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('are for the owner only, and work in read-only and suspended gyms', async () => {
+      const { owner, gym, gymId } = await enabledGym('h1');
+      const trainer = await adult('h1t');
+      await prisma.gymMember.create({ data: { gymId, userId: trainer.id, role: 'TRAINER', status: 'ACTIVE', joinedAt: new Date() } });
+      const memberPerson = await adult('h1m');
+      await activeMember(owner, gym, memberPerson);
+      const stranger = await adult('h1s');
+      for (const [who, token, status, code] of [
+        ['trainer', trainer.token, 403, 'GYM_FORBIDDEN'],
+        ['member', memberPerson.token, 403, 'GYM_FORBIDDEN'],
+        ['stranger', stranger.token, 404, 'GYM_NOT_FOUND'],
+      ] as const) {
+        for (const res of [await history(token, gymId), await preview(token, gymId)]) {
+          expect([who, res.status, res.json.code]).toEqual([who, status, code]);
+        }
+      }
+      expect((await api('GET', `/gyms/${gymId}/reminders/history`)).status).toBe(401);
+      expect((await api('GET', `/gyms/${gymId}/reminders/preview`)).status).toBe(401);
+
+      await prisma.gymSubscription.update({ where: { gymId }, data: { status: 'READ_ONLY' } });
+      expect([(await history(owner.token, gymId)).status, (await preview(owner.token, gymId)).status]).toEqual([200, 200]);
+      await prisma.gym.update({ where: { id: gymId }, data: { status: 'SUSPENDED' } });
+      expect([(await history(owner.token, gymId)).status, (await preview(owner.token, gymId)).status]).toEqual([200, 200]);
+    });
+
+    it('preview counts equal what the queue then queues; afterwards it reports queuedToday', async () => {
+      const { owner, gym, gymId } = await enabledGym('h2');
+      await feeFor(gymId, (await member(owner, gym, 'h2a')).membershipId, today);
+      await feeFor(gymId, (await member(owner, gym, 'h2b')).membershipId, addDays(today, 3));
+      await feeFor(gymId, (await member(owner, gym, 'h2c', false)).membershipId, today);
+
+      const before = await preview(owner.token, gymId);
+      expect(before.status).toBe(200);
+      expect(before.json).toMatchObject({
+        date: today,
+        whatsappEnabled: true,
+        available: true,
+        unavailableReason: null,
+        queuedToday: false,
+        wouldQueue: 2,
+        byType: { FEE_REMINDER_BEFORE: 1, FEE_REMINDER_DUE: 1, FEE_REMINDER_OVERDUE: 0 },
+        skipped: { NO_CONSENT: 1 },
+      });
+      expect(JSON.stringify(before.json)).not.toMatch(/\+91/);
+
+      expect(await queue(gymId, new Date())).toEqual({ status: 'QUEUED', queued: 2, skipped: { NO_CONSENT: 1 } });
+      const after = await preview(owner.token, gymId);
+      expect(after.json).toMatchObject({ queuedToday: true, wouldQueue: 0, skipped: { ALREADY_SENT: 2, NO_CONSENT: 1 } });
+      expect(after.json.usage).toMatchObject({ month: today.slice(0, 7), used: 2 });
+    });
+
+    it('preview shows what turning reminders on would do while they are off', async () => {
+      const { owner, gym, gymId } = await enabledGym('h3');
+      expect((await disable(owner.token, gymId)).status).toBe(200);
+      await feeFor(gymId, (await member(owner, gym, 'h3a')).membershipId, today);
+      expect((await preview(owner.token, gymId)).json).toMatchObject({ whatsappEnabled: false, wouldQueue: 1, skipped: {} });
+      expect(await logs(gymId)).toEqual([]); // nothing written
+    });
+
+    it('history shows a real day\'s outcomes, filters, pages without gaps, and never a phone number', async () => {
+      const { owner, gym, gymId } = await enabledGym('h4');
+      const people = [];
+      for (const label of ['h4a', 'h4b', 'h4c', 'h4d']) {
+        const m = await member(owner, gym, label);
+        await feeFor(gymId, m.membershipId, today);
+        people.push(m);
+      }
+      const [sentOk, rejected, withdraws, stays] = people;
+      if (!sentOk || !rejected || !withdraws || !stays) throw new Error('four members expected');
+      expect(await queue(gymId)).toMatchObject({ queued: 4 });
+      const consent = await api('PUT', `/gyms/${gymId}/membership/whatsapp-consent`, { token: withdraws.person.token, body: { whatsappConsent: false } });
+      expect(consent.status).toBe(200);
+      vi.spyOn(sender, 'send').mockImplementation(async (message) =>
+        message.to === rejected.person.phone
+          ? { outcome: 'REJECTED', errorCode: 'INVALID_NUMBER', retryable: false }
+          : { outcome: 'ACCEPTED', providerMessageId: `e2e-${tag}-${message.to}` },
+      );
+      await sendService.sendForGym(gymId, { now: NOW, templates: sendTemplates, sleep: async () => undefined });
+
+      const all = await history(owner.token, gymId);
+      expect(all.status).toBe(200);
+      const byMember = new Map((all.json.items as Json[]).map((i) => [i.member.id, i]));
+      expect(byMember.get(sentOk.membershipId)).toMatchObject({ status: 'SENT', outcome: null, member: { name: 'User h4a' }, reminderDate: today });
+      expect(byMember.get(sentOk.membershipId)?.sentAt).toEqual(expect.any(String));
+      expect(byMember.get(rejected.membershipId)).toMatchObject({ status: 'FAILED', outcome: 'INVALID_NUMBER', sentAt: null });
+      expect(byMember.get(withdraws.membershipId)).toMatchObject({ status: 'FAILED', outcome: 'CANCELLED_NO_CONSENT' });
+      expect(byMember.get(stays.membershipId)?.fee).toMatchObject({ dueDate: today });
+      const text = JSON.stringify(all.json);
+      for (const p of people) expect(text.includes(p.person.phone)).toBe(false);
+      expect(text).not.toContain(`e2e-${tag}-`); // no provider message ids
+
+      const failed = await history(owner.token, gymId, '?status=failed');
+      expect((failed.json.items as Json[]).map((i) => i.outcome).sort()).toEqual(['CANCELLED_NO_CONSENT', 'INVALID_NUMBER']);
+      const one = await history(owner.token, gymId, `?memberId=${stays.membershipId}`);
+      expect((one.json.items as Json[]).map((i) => i.member.id)).toEqual([stays.membershipId]);
+      const none = await history(owner.token, gymId, `?from=${addDays(today, 1)}`);
+      expect(none.json.items).toEqual([]);
+
+      const seen: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: { status: number; json: Json } = await history(owner.token, gymId, `?limit=3${cursor ? `&cursor=${cursor}` : ''}`);
+        expect(page.status).toBe(200);
+        seen.push(...(page.json.items as Json[]).map((i) => i.id as string));
+        cursor = page.json.nextCursor as string | null;
+      } while (cursor);
+      expect([...seen].sort()).toEqual((all.json.items as Json[]).map((i) => i.id as string).sort());
+      expect(new Set(seen).size).toBe(4);
+
+      expect((await history(owner.token, gymId, '?from=2026-01-01&to=2026-12-31')).json.code).toBe('VALIDATION_FAILED');
+      expect((await history(owner.token, gymId, `?cursor=${UNKNOWN_ID}`)).json.code).toBe('VALIDATION_FAILED');
+      expect((await history(owner.token, gymId, '?status=DELIVERED')).json.code).toBe('VALIDATION_FAILED');
+    });
+  });
 });

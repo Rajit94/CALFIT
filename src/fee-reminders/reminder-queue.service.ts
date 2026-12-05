@@ -8,7 +8,8 @@ import { REMINDER_SKIP_REASONS, REMINDER_TEMPLATE_CATEGORY } from './reminder-co
 import type { FeeReminderType, ReminderSkipReason } from './reminder-constants.js';
 import { lockReminderSettings } from './reminder-lock.js';
 import { planReminders } from './reminder-planner.js';
-import type { ReminderPlanFee } from './reminder-planner.js';
+import type { ReminderPlanFee, ReminderPlanInput } from './reminder-planner.js';
+import type { ReminderScheduleSettings } from './reminder-schedule.js';
 
 // Step 5: turns one gym's reminders for one IST day into QUEUED whatsapp_message_logs rows. Nothing is sent here.
 //
@@ -100,103 +101,9 @@ export async function queueInTransaction(tx: ReminderQueueDb, gymId: string, opt
   });
   if (done) return { status: 'ALREADY_DONE' };
 
-  // 2. The gym, its subscription, settings and this month's usage.
-  const gym = await tx.gym.findUnique({ where: { id: gymId }, select: { status: true } });
-  if (!gym) throw new Error('Gym not found');
-  const subscription = await tx.gymSubscription.findUnique({
-    where: { gymId },
-    select: { status: true, monthlyMessageLimit: true },
-  });
-  const settings = await tx.gymReminderSettings.findUnique({
-    where: { gymId },
-    select: {
-      whatsappEnabled: true,
-      remindBeforeDays: true,
-      remindOnDueDate: true,
-      remindWhenOverdue: true,
-      overdueRepeatEveryDays: true,
-      maxOverdueReminders: true,
-    },
-  });
-  if (!settings) throw new Error('Reminder settings not found'); // the lock has just created it if it was missing
-  const usage = await tx.gymMessageUsage.findUnique({
-    where: { gymId_period: { gymId, period: month } },
-    select: { sentCount: true },
-  });
-  const limit = subscription?.monthlyMessageLimit ?? 0;
-  const used = usage?.sentCount ?? 0;
-
-  // 3. Unpaid fees of active members whose due date can match a reminder today. The planner decides exactly.
-  const fees = await tx.memberFee.findMany({
-    where: {
-      gymId,
-      status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] },
-      dueDate: { in: candidateDueDates(settings, today).map(fromDateOnly) },
-      gymMember: { role: 'MEMBER', status: 'ACTIVE' },
-    },
-    select: {
-      id: true,
-      status: true,
-      amount: true,
-      amountPaid: true,
-      dueDate: true,
-      gymMember: {
-        select: {
-          id: true,
-          role: true,
-          status: true,
-          whatsappConsent: true,
-          userId: true,
-          user: { select: { status: true, deletedAt: true, phone: true, phoneVerifiedAt: true, dateOfBirth: true } },
-        },
-      },
-    },
-    orderBy: { id: 'asc' },
-  });
-
-  const phones = new Map<string, string>(); // membership id -> verified phone, never logged
-  const planFees: ReminderPlanFee[] = fees.map((fee) => {
-    const { user, ...membership } = fee.gymMember;
-    if (user) phones.set(membership.id, user.phone);
-    return {
-      fee: { id: fee.id, status: fee.status, amountPaise: toPaise(fee.amount), paidPaise: toPaise(fee.amountPaid), dueDate: toDateOnly(fee.dueDate) },
-      membership,
-      account: user
-        ? {
-            status: user.status,
-            deletedAt: user.deletedAt,
-            phoneVerifiedAt: user.phoneVerifiedAt,
-            dateOfBirth: user.dateOfBirth ? toDateOnly(user.dateOfBirth) : null,
-          }
-        : null,
-    };
-  });
-
-  // 4. Reminders that already exist: the same fee and slot (any status), and memberships whose slot today is used.
-  const feeIds = fees.map((fee) => fee.id);
-  const membershipIds = [...new Set(fees.map((fee) => fee.gymMember.id))];
-  const existing = feeIds.length
-    ? await tx.whatsAppMessageLog.findMany({
-        where: { memberFeeId: { in: feeIds }, dedupeKey: { not: null } },
-        select: { dedupeKey: true },
-      })
-    : [];
-  const slotsUsed = membershipIds.length
-    ? await tx.whatsAppMessageLog.findMany({
-        where: { gymMemberId: { in: membershipIds }, reminderDate: fromDateOnly(today) },
-        select: { gymMemberId: true },
-      })
-    : [];
-
-  const plan = planReminders({
-    today,
-    gym: { status: gym.status, subscriptionStatus: subscription?.status ?? null, whatsappEnabled: settings.whatsappEnabled },
-    settings,
-    fees: planFees,
-    sentKeys: new Set(existing.flatMap((row) => (row.dedupeKey ? [row.dedupeKey] : []))),
-    membershipsWithReminderToday: new Set(slotsUsed.flatMap((row) => (row.gymMemberId ? [row.gymMemberId] : []))),
-    remainingAllowance: limit - used,
-  });
+  // 2-4. Everything the plan needs, read under the lock.
+  const { input, phones, limit } = await readPlanInput(tx, gymId, today, null);
+  const plan = planReminders(input);
   const skipped = nonZero(plan.skipped);
   if (plan.toQueue.length === 0) return { status: 'NOTHING_QUEUED', skipped };
 
@@ -234,6 +141,137 @@ export async function queueInTransaction(tx: ReminderQueueDb, gymId: string, opt
     },
   });
   return { status: 'QUEUED', queued: plan.toQueue.length, skipped };
+}
+
+export type PlanReadDb = Pick<
+  PrismaService,
+  'gym' | 'gymSubscription' | 'gymReminderSettings' | 'gymMessageUsage' | 'memberFee' | 'whatsAppMessageLog'
+>;
+
+export type PlanSettings = ReminderScheduleSettings & { whatsappEnabled: boolean };
+
+export interface PlanRead {
+  input: ReminderPlanInput;
+  phones: Map<string, string>; // membership id -> verified phone, never logged
+  limit: number; // this month's allowance
+  used: number; // sentCount for this IST month
+}
+
+// Everything the planner needs for one gym on one IST day: the gym, its subscription, settings, this month's usage,
+// the unpaid fees of active members whose due date can match, and the reminders that already exist. Reads only.
+// The queue calls it under the reminder lock (its settings row then always exists: whenMissing null means throw);
+// the preview calls it without a lock and passes the defaults for a missing settings row.
+export async function readPlanInput(
+  tx: PlanReadDb,
+  gymId: string,
+  today: string,
+  whenMissing: PlanSettings | null,
+): Promise<PlanRead> {
+  const month = today.slice(0, 7);
+
+  // The gym, its subscription, settings and this month's usage.
+  const gym = await tx.gym.findUnique({ where: { id: gymId }, select: { status: true } });
+  if (!gym) throw new Error('Gym not found');
+  const subscription = await tx.gymSubscription.findUnique({
+    where: { gymId },
+    select: { status: true, monthlyMessageLimit: true },
+  });
+  const stored = await tx.gymReminderSettings.findUnique({
+    where: { gymId },
+    select: {
+      whatsappEnabled: true,
+      remindBeforeDays: true,
+      remindOnDueDate: true,
+      remindWhenOverdue: true,
+      overdueRepeatEveryDays: true,
+      maxOverdueReminders: true,
+    },
+  });
+  const settings = stored ?? whenMissing;
+  if (!settings) throw new Error('Reminder settings not found'); // the queue's lock has just created it if it was missing
+  const usage = await tx.gymMessageUsage.findUnique({
+    where: { gymId_period: { gymId, period: month } },
+    select: { sentCount: true },
+  });
+  const limit = subscription?.monthlyMessageLimit ?? 0;
+  const used = usage?.sentCount ?? 0;
+
+  // Unpaid fees of active members whose due date can match a reminder today. The planner decides exactly.
+  const fees = await tx.memberFee.findMany({
+    where: {
+      gymId,
+      status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] },
+      dueDate: { in: candidateDueDates(settings, today).map(fromDateOnly) },
+      gymMember: { role: 'MEMBER', status: 'ACTIVE' },
+    },
+    select: {
+      id: true,
+      status: true,
+      amount: true,
+      amountPaid: true,
+      dueDate: true,
+      gymMember: {
+        select: {
+          id: true,
+          role: true,
+          status: true,
+          whatsappConsent: true,
+          userId: true,
+          user: { select: { status: true, deletedAt: true, phone: true, phoneVerifiedAt: true, dateOfBirth: true } },
+        },
+      },
+    },
+    orderBy: { id: 'asc' },
+  });
+
+  const phones = new Map<string, string>();
+  const planFees: ReminderPlanFee[] = fees.map((fee) => {
+    const { user, ...membership } = fee.gymMember;
+    if (user) phones.set(membership.id, user.phone);
+    return {
+      fee: { id: fee.id, status: fee.status, amountPaise: toPaise(fee.amount), paidPaise: toPaise(fee.amountPaid), dueDate: toDateOnly(fee.dueDate) },
+      membership,
+      account: user
+        ? {
+            status: user.status,
+            deletedAt: user.deletedAt,
+            phoneVerifiedAt: user.phoneVerifiedAt,
+            dateOfBirth: user.dateOfBirth ? toDateOnly(user.dateOfBirth) : null,
+          }
+        : null,
+    };
+  });
+
+  // Reminders that already exist: the same fee and slot (any status), and memberships whose slot today is used.
+  const feeIds = fees.map((fee) => fee.id);
+  const membershipIds = [...new Set(fees.map((fee) => fee.gymMember.id))];
+  const existing = feeIds.length
+    ? await tx.whatsAppMessageLog.findMany({
+        where: { memberFeeId: { in: feeIds }, dedupeKey: { not: null } },
+        select: { dedupeKey: true },
+      })
+    : [];
+  const slotsUsed = membershipIds.length
+    ? await tx.whatsAppMessageLog.findMany({
+        where: { gymMemberId: { in: membershipIds }, reminderDate: fromDateOnly(today) },
+        select: { gymMemberId: true },
+      })
+    : [];
+
+  return {
+    input: {
+      today,
+      gym: { status: gym.status, subscriptionStatus: subscription?.status ?? null, whatsappEnabled: settings.whatsappEnabled },
+      settings,
+      fees: planFees,
+      sentKeys: new Set(existing.flatMap((row) => (row.dedupeKey ? [row.dedupeKey] : []))),
+      membershipsWithReminderToday: new Set(slotsUsed.flatMap((row) => (row.gymMemberId ? [row.gymMemberId] : []))),
+      remainingAllowance: limit - used,
+    },
+    phones,
+    limit,
+    used,
+  };
 }
 
 // Every due date that could match a reminder today: before-due, due today, and each overdue repeat. A superset;

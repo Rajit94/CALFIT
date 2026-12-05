@@ -212,6 +212,12 @@ export function makeReminderDb() {
     whatsAppMessageLog: {
       // The sender's claim: the oldest QUEUED fee reminder of a gym for a date.
       findFirst: async ({ where, select }: Row) => {
+        // The history's cursor check: this id, in this gym, a fee reminder.
+        if ('id' in where) {
+          expectKeys('whatsAppMessageLog.findFirst where', where, ['id', 'gymId', 'type']);
+          const row = state.logs.find((l) => l.id === where.id && l.gymId === where.gymId && where.type.in.includes(l.type));
+          return pick(row, select);
+        }
         expectKeys('whatsAppMessageLog.findFirst where', where, ['gymId', 'status', 'reminderDate', 'type']);
         const rows = state.logs
           .filter(
@@ -236,13 +242,48 @@ export function makeReminderDb() {
         return { count: 1 };
       },
       // Either existing dedupe keys for some fees, memberships whose slot on a date is used, or the recovery's rows.
-      findMany: async ({ where, distinct, orderBy }: Row) => {
+      findMany: async ({ where, distinct, orderBy, ...rest }: Row) => {
         if ('OR' in where || 'AND' in where) {
           const rows = state.logs
             .filter((l) => matchLog(l, where))
             .sort((a, b) => (orderBy?.gymId ? (a.gymId < b.gymId ? -1 : a.gymId > b.gymId ? 1 : 0) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
           if (distinct) return [...new Set(rows.map((l) => l.gymId))].map((gymId) => ({ gymId }));
           return rows.map((l) => ({ id: l.id, status: l.status, reminderDate: l.reminderDate, queuedAt: l.queuedAt }));
+        }
+        // The owner's history: newest first (queuedAt, then id), filters, Prisma-style cursor paging.
+        if ('gymId' in where) {
+          expectKeys('whatsAppMessageLog.findMany where', where, ['gymId', 'type', 'status', 'gymMemberId', 'reminderDate']);
+          const ms = (d: unknown) => (d instanceof Date ? d.getTime() : Number.NaN);
+          let rows = state.logs
+            .filter(
+              (l) =>
+                l.gymId === where.gymId &&
+                where.type.in.includes(l.type) &&
+                (where.status === undefined || l.status === where.status) &&
+                (where.gymMemberId === undefined || l.gymMemberId === where.gymMemberId) &&
+                (where.reminderDate?.gte === undefined || ms(l.reminderDate) >= ms(where.reminderDate.gte)) &&
+                (where.reminderDate?.lte === undefined || ms(l.reminderDate) <= ms(where.reminderDate.lte)),
+            )
+            .sort((a, b) => ms(b.queuedAt) - ms(a.queuedAt) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+          if (rest.cursor) rows = rows.slice(rows.findIndex((l) => l.id === rest.cursor.id) + (rest.skip ?? 0));
+          if (rest.take !== undefined) rows = rows.slice(0, rest.take);
+          return rows.map((l) => {
+            const m = state.members.find((x) => x.id === l.gymMemberId);
+            const u = m ? state.users.find((x) => x.id === m.userId) : undefined;
+            const f = state.fees.find((x) => x.id === l.memberFeeId);
+            return {
+              id: l.id,
+              type: l.type,
+              status: l.status,
+              reminderDate: l.reminderDate ?? null,
+              queuedAt: l.queuedAt,
+              sentAt: l.sentAt ?? null,
+              failedAt: l.failedAt ?? null,
+              errorCode: l.errorCode ?? null,
+              gymMember: m ? { id: m.id, invitedName: m.invitedName ?? null, user: u ? { name: u.name ?? null } : null } : null,
+              memberFee: f ? { id: f.id, dueDate: f.dueDate } : null,
+            };
+          });
         }
         if ('memberFeeId' in where) {
           expectKeys('whatsAppMessageLog.findMany where', where, ['memberFeeId', 'dedupeKey']);
