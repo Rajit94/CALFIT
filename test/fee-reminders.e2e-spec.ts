@@ -6,6 +6,7 @@ import { addDays } from '../src/common/date-only.js';
 import { istDateString } from '../src/common/profile/age.js';
 import type { FeeReminderType } from '../src/fee-reminders/reminder-constants.js';
 import type { ReminderTemplate } from '../src/fee-reminders/reminder-availability.service.js';
+import type { ReminderJobService } from '../src/fee-reminders/reminder-job.service.js';
 import type { QueueResult, ReminderQueueService } from '../src/fee-reminders/reminder-queue.service.js';
 import type { ReminderSendService } from '../src/fee-reminders/reminder-send.service.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
@@ -956,6 +957,216 @@ describe('queueing reminders', () => {
       expect(await planSending).toBeNull();
       expect(sent).toEqual({ sent: 1, failed: 0, unknown: 0, cancelled: {} });
       await expectUsageMatchesLogs(gymId);
+    });
+  });
+
+  // ---------------------------------------------------------------- the scheduled job (Step 7)
+
+  describe('the scheduled job', () => {
+    let JobClass: typeof ReminderJobService;
+    let lease: typeof import('../src/fee-reminders/reminder-lease.js');
+    let job: ReminderJobService;
+    let sender: WhatsAppSender;
+    const instant = async () => undefined;
+    const tick = (j: ReminderJobService, now: Date = NOW) => j.tick(now, { sleep: instant });
+
+    // A job instance whose kill switch is on. The app's own instance keeps FEE_REMINDERS_JOB_ENABLED=false (fixed by
+    // the e2e environment), so the cron never does anything during tests.
+    const enabledJob = () => {
+      const { ReminderAvailabilityService: AvailabilityClass } = availabilityModule;
+      return new JobClass(
+        prisma,
+        { get: () => true } as never,
+        app.get(AvailabilityClass),
+        app.get(queueModule.ReminderQueueService),
+        app.get(sendModule.ReminderSendService),
+      );
+    };
+    let availabilityModule: typeof import('../src/fee-reminders/reminder-availability.service.js');
+    let queueModule: typeof import('../src/fee-reminders/reminder-queue.service.js');
+    let sendModule: typeof import('../src/fee-reminders/reminder-send.service.js');
+
+    beforeAll(async () => {
+      ({ ReminderJobService: JobClass } = await import('../src/fee-reminders/reminder-job.service.js'));
+      lease = await import('../src/fee-reminders/reminder-lease.js');
+      availabilityModule = await import('../src/fee-reminders/reminder-availability.service.js');
+      queueModule = await import('../src/fee-reminders/reminder-queue.service.js');
+      sendModule = await import('../src/fee-reminders/reminder-send.service.js');
+      const { WhatsAppSender: SenderClass } = await import('../src/whatsapp/whatsapp-sender.js');
+      sender = app.get(SenderClass);
+      // A lease left behind by an interrupted run would make every tick here answer LEASE_HELD.
+      await prisma.jobLock.updateMany({ where: { name: 'fee_reminders' }, data: { lockedUntil: null } });
+      job = enabledJob();
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    afterAll(async () => {
+      await prisma.jobLock.deleteMany({ where: { name: { startsWith: `e2e-${tag}` } } });
+    });
+
+    // Waits (about 15 s at most) until a statement matching `pattern` is blocked by exactly this backend.
+    async function waitForBlockedBy(holderPid: number, pattern: string): Promise<void> {
+      for (let i = 0; i < 300; i += 1) {
+        const rows = await prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND ${holderPid}::int = ANY(pg_blocking_pids(pid)) AND query LIKE ${pattern}`;
+        if ((rows[0]?.n ?? 0) > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error(`nothing matching ${pattern} was blocked by backend ${holderPid}`);
+    }
+
+    it('does nothing while FEE_REMINDERS_JOB_ENABLED is false, as the app\'s own job instance is in tests', async () => {
+      const { owner, gym, gymId } = await enabledGym('j1');
+      await feeFor(gymId, (await member(owner, gym, 'j1a')).membershipId, today);
+      expect(await tick(app.get(JobClass))).toEqual({ status: 'DISABLED' });
+      expect(await logs(gymId)).toEqual([]);
+    });
+
+    it('queues and sends in one tick, releases the lease, and changes nothing at a later tick the same day', async () => {
+      const { owner, gym, gymId } = await enabledGym('j2');
+      const a = await member(owner, gym, 'j2a');
+      const b = await member(owner, gym, 'j2b');
+      await feeFor(gymId, a.membershipId, today);
+      await feeFor(gymId, b.membershipId, today);
+      const spy = vi.spyOn(sender, 'send');
+
+      expect(await tick(job)).toMatchObject({ status: 'DONE' });
+      expect((await logs(gymId)).map((r) => r.status)).toEqual(['SENT', 'SENT']);
+      expect(spy.mock.calls.map(([m]) => m.to).filter((to) => to === a.person.phone || to === b.person.phone).sort()).toEqual(
+        [a.person.phone, b.person.phone].sort(),
+      );
+      expect((await prisma.jobLock.findUniqueOrThrow({ where: { name: 'fee_reminders' } })).lockedUntil).toBeNull();
+      const actions = (await prisma.auditLog.findMany({ where: { gymId, action: { startsWith: 'fee_reminders.' } } })).map((x) => x.action);
+      expect(actions.sort()).toEqual(['fee_reminders.queued', 'fee_reminders.sent']);
+
+      spy.mockClear();
+      expect(await tick(job, new Date(NOW.getTime() + 15 * 60_000))).toMatchObject({ status: 'DONE' });
+      expect(spy.mock.calls.some(([m]) => m.to === a.person.phone || m.to === b.person.phone)).toBe(false);
+      expect(await logs(gymId)).toHaveLength(2);
+    });
+
+    it('lets only one of two instances work when their ticks start at the same moment', async () => {
+      const { owner, gym, gymId } = await enabledGym('j3');
+      const a = await member(owner, gym, 'j3a');
+      await feeFor(gymId, a.membershipId, today);
+      const spy = vi.spyOn(sender, 'send');
+
+      const results = await Promise.all([tick(job), tick(enabledJob())]);
+      expect(results.map((r) => r.status).sort()).toEqual(['DONE', 'LEASE_HELD']);
+      expect(spy.mock.calls.filter(([m]) => m.to === a.person.phone)).toHaveLength(1);
+      expect((await logs(gymId)).map((r) => r.status)).toEqual(['SENT']);
+    });
+
+    it('fences a lost lease: a takeover waits for the old holder\'s open transaction, which can then do nothing more', async () => {
+      const name = `e2e-${tag}-lease`;
+      const first = await lease.acquireLease(prisma, name, 'A', 1_000);
+      if (!first) throw new Error('lease expected');
+      expect(await lease.acquireLease(prisma, name, 'B', 1_000)).toBeNull();
+
+      const gate = latch<void>();
+      const ready = latch<number>();
+      // A's transaction checks its lease (FOR SHARE) and stays open, as a queue or claim transaction would.
+      const holder = prisma
+        .$transaction(
+          async (tx) => {
+            await lease.leaseGuard(first)(tx);
+            const [backend] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+            if (!backend) throw new Error('no backend pid');
+            ready.open(backend.pid);
+            await gate.opened;
+          },
+          { timeout: 20_000 },
+        )
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      let takeover: Promise<unknown> | null = null;
+      try {
+        const holderPid = await holderReady(ready.opened, holder);
+        await new Promise((resolve) => setTimeout(resolve, 1_200)); // A's lease expires
+        takeover = lease.acquireLease(prisma, name, 'B', 60_000).then(
+          (result) => result,
+          (error: unknown) => ({ error }),
+        );
+        await waitForBlockedBy(holderPid, '%UPDATE "job_locks"%'); // B waits for A's transaction
+      } finally {
+        gate.open();
+      }
+      expect(await holder).toBeNull();
+      expect(await takeover).toEqual({ name, holder: 'B', fenceToken: first.fenceToken + 1 });
+
+      const lost = await prisma
+        .$transaction(async (tx) => lease.leaseGuard(first)(tx))
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      expect(lost).toBeInstanceOf(lease.LeaseLostError);
+      expect(await lease.renewLease(prisma, first, 60_000)).toBe(false);
+      await lease.releaseLease(prisma, first); // not A's any more: changes nothing
+      expect((await prisma.jobLock.findUniqueOrThrow({ where: { name } })).holder).toBe('B');
+    });
+
+    it('recovers a stale SENDING message and an earlier day\'s QUEUED one, and leaves a recent SENDING one alone', async () => {
+      const { owner, gym, gymId } = await enabledGym('j4');
+      const a = await member(owner, gym, 'j4a');
+      const b = await member(owner, gym, 'j4b');
+      const c = await member(owner, gym, 'j4c');
+      const yesterday = addDays(today, -1);
+      await feeFor(gymId, c.membershipId, yesterday);
+      expect(await queue(gymId, at(yesterday))).toMatchObject({ queued: 1 }); // never sent: expires today
+      await feeFor(gymId, a.membershipId, today);
+      await feeFor(gymId, b.membershipId, today);
+      expect(await queue(gymId)).toMatchObject({ queued: 2 });
+      const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+      await prisma.whatsAppMessageLog.updateMany({ where: { gymId, gymMemberId: a.membershipId }, data: { status: 'SENDING', sentAt: minutesAgo(20) } });
+      await prisma.whatsAppMessageLog.updateMany({ where: { gymId, gymMemberId: b.membershipId }, data: { status: 'SENDING', sentAt: minutesAgo(5) } });
+
+      const result = await tick(job);
+      expect(result).toMatchObject({ status: 'DONE' });
+      const byMember = new Map((await logs(gymId)).map((r) => [r.gymMemberId, r]));
+      expect(byMember.get(a.membershipId)).toMatchObject({ status: 'FAILED', errorCode: 'UNKNOWN_OUTCOME', errorMessage: 'STALE_SENDING', sentAt: null });
+      expect(byMember.get(b.membershipId)?.status).toBe('SENDING');
+      expect(byMember.get(c.membershipId)).toMatchObject({ status: 'FAILED', errorCode: 'EXPIRED' });
+
+      const counts = async (period: string) => {
+        const row = await prisma.gymMessageUsage.findUnique({ where: { gymId_period: { gymId, period } } });
+        return [row?.sentCount, row?.failedCount];
+      };
+      if (yesterday.slice(0, 7) === today.slice(0, 7)) {
+        expect(await counts(today.slice(0, 7))).toEqual([2, 1]); // 3 reserved, 1 returned (expired); 1 unknown failure
+      } else {
+        expect([await counts(today.slice(0, 7)), await counts(yesterday.slice(0, 7))]).toEqual([[2, 1], [0, 0]]);
+      }
+    });
+
+    it('retries a gym whose queueing failed at the next tick the same day, and goes on with the other gyms', async () => {
+      const { owner, gym, gymId } = await enabledGym('j5');
+      const other = await enabledGym('j5x');
+      await feeFor(gymId, (await member(owner, gym, 'j5a')).membershipId, today);
+      await feeFor(other.gymId, (await member(other.owner, other.gym, 'j5b')).membershipId, today);
+      const original = queueService.queueForGym.bind(queueService);
+      let failOnce = true;
+      vi.spyOn(queueService, 'queueForGym').mockImplementation(async (id, options) => {
+        if (id === gymId && failOnce) {
+          failOnce = false;
+          throw new Error('boom');
+        }
+        return original(id, options);
+      });
+
+      const first = await tick(job);
+      expect(first).toMatchObject({ status: 'DONE' });
+      expect(first.status === 'DONE' && first.failedGyms >= 1).toBe(true);
+      expect([await logs(gymId), (await logs(other.gymId)).map((r) => r.status)]).toEqual([[], ['SENT']]);
+
+      expect(await tick(job, new Date(NOW.getTime() + 15 * 60_000))).toMatchObject({ status: 'DONE' });
+      expect((await logs(gymId)).map((r) => r.status)).toEqual(['SENT']);
     });
   });
 });

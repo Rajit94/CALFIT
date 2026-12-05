@@ -23,7 +23,7 @@ const pick = (row: Row | undefined, select?: Row): Row | null =>
 
 export function makeReminderDb() {
   const gym = makeGymDb();
-  const state = { ...gym.state, usage: [] as Row[], fees: [] as Row[], logs: [] as Row[] };
+  const state = { ...gym.state, usage: [] as Row[], fees: [] as Row[], logs: [] as Row[], locks: [] as Row[] };
   const control = {
     rawCalls: [] as string[],
     failAuditAction: null as string | null,
@@ -36,6 +36,58 @@ export function makeReminderDb() {
   };
   const sameDay = (a: unknown, b: unknown): boolean => a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
 
+  // The recovery's where clauses: AND / OR of gymId, type { in }, status, and null or { lt } on dates.
+  const matchLog = (l: Row, where: Row): boolean =>
+    Object.entries(where).every(([key, cond]) => {
+      if (key === 'AND') return cond.every((w: Row) => matchLog(l, w));
+      if (key === 'OR') return cond.some((w: Row) => matchLog(l, w));
+      if (key === 'gymId' || key === 'status') return l[key] === cond;
+      if (key === 'type') return cond.in.includes(l.type);
+      if (key === 'sentAt' || key === 'queuedAt' || key === 'reminderDate') {
+        if (cond === null) return l[key] === null || l[key] === undefined;
+        return l[key] instanceof Date && l[key].getTime() < cond.lt.getTime();
+      }
+      throw new Error(`fake-reminder-db: unexpected whatsAppMessageLog where key ${key}`);
+    });
+
+  // job_locks, by the statements in reminder-lease.ts. "now" is Date.now(), so fake timers move it.
+  const lockRaw = (sql: string, values: unknown[]): Row[] | number | undefined => {
+    if (!sql.includes('"job_locks"')) return undefined;
+    const now = Date.now();
+    const live = (l: Row) => l.lockedUntil !== null && l.lockedUntil > now;
+    if (sql.includes('INSERT INTO "job_locks"')) {
+      if (state.locks.some((l) => l.name === values[0])) return 0;
+      state.locks.push({ name: values[0], holder: null, fenceToken: 0, lockedUntil: null });
+      return 1;
+    }
+    if (sql.includes('SET "holder"')) {
+      const [holder, ttl, name] = values;
+      const row = state.locks.find((l) => l.name === name);
+      if (!row || live(row)) return [];
+      Object.assign(row, { holder, fenceToken: row.fenceToken + 1, lockedUntil: now + Number(ttl) });
+      return [{ fenceToken: row.fenceToken }];
+    }
+    if (sql.includes('SELECT 1 AS "ok"')) {
+      const [name, holder, token] = values;
+      const row = state.locks.find((l) => l.name === name && l.holder === holder && l.fenceToken === token && live(l));
+      return row ? [{ ok: 1 }] : [];
+    }
+    if (sql.includes('"lockedUntil" = NULL')) {
+      const [name, holder, token] = values;
+      const row = state.locks.find((l) => l.name === name && l.holder === holder && l.fenceToken === token);
+      if (row) row.lockedUntil = null;
+      return row ? 1 : 0;
+    }
+    if (sql.includes('SET "lockedUntil" = timezone')) {
+      const [ttl, name, holder, token] = values;
+      const row = state.locks.find((l) => l.name === name && l.holder === holder && l.fenceToken === token && live(l));
+      if (!row) return [];
+      row.lockedUntil = now + Number(ttl);
+      return [{ fenceToken: row.fenceToken }];
+    }
+    throw new Error(`fake-reminder-db: unexpected job_locks SQL: ${sql}`);
+  };
+
   const models = {
     ...gym.models,
     gymSubscription: {
@@ -44,6 +96,13 @@ export function makeReminderDb() {
     },
     gymReminderSettings: {
       ...gym.models.gymReminderSettings,
+      // The job's list of gyms with reminders on, in id order.
+      findMany: async ({ where, orderBy }: Row) => {
+        expectKeys('gymReminderSettings.findMany where', where, ['whatsappEnabled']);
+        const rows = state.settings.filter((r) => r.whatsappEnabled === where.whatsappEnabled);
+        if (orderBy?.gymId === 'asc') rows.sort((a, b) => (a.gymId < b.gymId ? -1 : a.gymId > b.gymId ? 1 : 0));
+        return rows.map((r) => ({ gymId: r.gymId }));
+      },
       findUnique: async ({ where, select }: Row) => pick(state.settings.find((s) => s.gymId === where.gymId), select),
       update: async ({ where, data }: Row) => {
         const row = state.settings.find((s) => s.gymId === where.gymId);
@@ -176,8 +235,15 @@ export function makeReminderDb() {
         Object.assign(row, data);
         return { count: 1 };
       },
-      // Either existing dedupe keys for some fees, or memberships whose slot on a date is used.
-      findMany: async ({ where }: Row) => {
+      // Either existing dedupe keys for some fees, memberships whose slot on a date is used, or the recovery's rows.
+      findMany: async ({ where, distinct, orderBy }: Row) => {
+        if ('OR' in where || 'AND' in where) {
+          const rows = state.logs
+            .filter((l) => matchLog(l, where))
+            .sort((a, b) => (orderBy?.gymId ? (a.gymId < b.gymId ? -1 : a.gymId > b.gymId ? 1 : 0) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+          if (distinct) return [...new Set(rows.map((l) => l.gymId))].map((gymId) => ({ gymId }));
+          return rows.map((l) => ({ id: l.id, status: l.status, reminderDate: l.reminderDate, queuedAt: l.queuedAt }));
+        }
         if ('memberFeeId' in where) {
           expectKeys('whatsAppMessageLog.findMany where', where, ['memberFeeId', 'dedupeKey']);
           return state.logs
@@ -210,6 +276,8 @@ export function makeReminderDb() {
     $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join('?');
       control.rawCalls.push(sql);
+      const lock = lockRaw(sql, values);
+      if (Array.isArray(lock)) return lock;
       if (sql.includes('FROM "gym_reminder_settings"') && sql.includes('FOR UPDATE')) return [];
       // The conditional allowance reservation: INSERT ... ON CONFLICT DO UPDATE ... WHERE sentCount + n <= limit.
       if (sql.includes('INSERT INTO "gym_message_usage"')) {
@@ -231,6 +299,8 @@ export function makeReminderDb() {
     $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join('?');
       control.rawCalls.push(sql);
+      const lock = lockRaw(sql, values);
+      if (typeof lock === 'number') return lock;
       if (sql.includes('INSERT INTO "gym_reminder_settings"')) {
         const gymId = values[0];
         if (state.settings.some((s) => s.gymId === gymId)) return 0;

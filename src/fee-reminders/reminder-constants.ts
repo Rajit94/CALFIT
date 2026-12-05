@@ -57,3 +57,26 @@ export const REMINDER_UNKNOWN_OUTCOME = 'UNKNOWN_OUTCOME';
 
 // Waits before each further attempt after a retryable rejection: two retries, three attempts in all.
 export const REMINDER_SEND_RETRY_DELAYS_MS = [2_000, 5_000] as const;
+
+// ---------------------------------------------------------------- the scheduled job (Step 7)
+
+// One tick every 15 minutes from 10:00 to 19:45 IST. 10:00 is the first; later ticks retry what an earlier tick of
+// the same IST day could not finish. Nothing is queued after the last tick, and earlier days are never made up.
+export const FEE_REMINDERS_CRON = '0 */15 10-19 * * *';
+export const FEE_REMINDERS_TIME_ZONE = 'Asia/Kolkata';
+export const FEE_REMINDERS_FIRST_IST_HOUR = 10;
+export const FEE_REMINDERS_LAST_IST_HOUR = 19; // the 19:45 tick is the last
+
+// The job_locks row that only one app instance can hold at a time.
+export const FEE_REMINDERS_LEASE_NAME = 'fee_reminders';
+export const FEE_REMINDERS_LEASE_TTL_MS = 5 * 60_000; // renewed after each gym
+
+// A message still SENDING this long after it was claimed (sentAt) is given up as UNKNOWN_OUTCOME.
+export const REMINDER_STALE_SENDING_MS = 15 * 60_000;
+export const REMINDER_STALE_SENDING = 'STALE_SENDING'; // errorMessage of such a message
+// A QUEUED message from an earlier IST day is never sent: FAILED with this code, allowance returned.
+export const REMINDER_EXPIRED = 'EXPIRED';
+
+// Transient database errors worth trying again, per gym step: transaction timeout, write conflict, lost connection.
+export const TRANSIENT_DB_ERROR_CODES = ['P2028', 'P2034', 'P1001', 'P1017'] as const;
+export const JOB_RETRY_DELAYS_MS = [1_000, 3_000] as const; // three attempts in all

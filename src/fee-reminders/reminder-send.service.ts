@@ -177,7 +177,9 @@ export async function claimNext(tx: ReminderSendDb, gymId: string, today: string
 
   const claimed = await tx.whatsAppMessageLog.updateMany({
     where: { id: row.id, status: 'QUEUED' },
-    data: { status: 'SENDING', toPhone: checked.message.to }, // the account's current verified phone
+    // The account's current verified phone. sentAt is the claim time while SENDING (Step 7 gives up on a message
+    // that stays SENDING too long); finishing replaces it with the acceptance time, or clears it.
+    data: { status: 'SENDING', toPhone: checked.message.to, sentAt: new Date() },
   });
   if (claimed.count !== 1) return { kind: 'RACED' };
   return { kind: 'CLAIMED', logId: row.id, period, message: checked.message };
@@ -286,7 +288,7 @@ export async function finish(
   if (result.outcome === 'REJECTED') {
     const done = await tx.whatsAppMessageLog.updateMany({
       where: { id: logId, status: 'SENDING' },
-      data: { status: 'FAILED', errorCode: result.errorCode, failedAt: now },
+      data: { status: 'FAILED', errorCode: result.errorCode, failedAt: now, sentAt: null },
     });
     if (done.count !== 1) return 'ALREADY_FINISHED';
     await adjustUsage(tx, gymId, period, { sentCount: -1, failedCount: 1 });
@@ -294,7 +296,7 @@ export async function finish(
   }
   const done = await tx.whatsAppMessageLog.updateMany({
     where: { id: logId, status: 'SENDING' },
-    data: { status: 'FAILED', errorCode: REMINDER_UNKNOWN_OUTCOME, errorMessage: result.errorCode, failedAt: now },
+    data: { status: 'FAILED', errorCode: REMINDER_UNKNOWN_OUTCOME, errorMessage: result.errorCode, failedAt: now, sentAt: null },
   });
   if (done.count !== 1) return 'ALREADY_FINISHED';
   await adjustUsage(tx, gymId, period, { sentCount: 0, failedCount: 1 });
@@ -302,8 +304,8 @@ export async function finish(
 }
 
 // The usage row was created when the message was queued. Its CHECK constraint refuses a negative count.
-async function adjustUsage(
-  tx: ReminderSendDb,
+export async function adjustUsage(
+  tx: Pick<PrismaService, 'gymMessageUsage'>,
   gymId: string,
   period: string,
   change: { sentCount: number; failedCount: number },

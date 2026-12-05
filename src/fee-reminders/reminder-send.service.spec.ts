@@ -21,6 +21,7 @@ class FakeSender extends WhatsAppSender {
   readonly sent: WhatsAppTemplateMessage[] = [];
   script: Array<WhatsAppSendResult | Error> = [];
   calledInTransaction = false;
+  onSend: (() => void) | null = null; // runs while the message is with the "provider"
   constructor(private readonly inTransaction: () => boolean) {
     super();
   }
@@ -30,6 +31,7 @@ class FakeSender extends WhatsAppSender {
   async send(message: WhatsAppTemplateMessage): Promise<WhatsAppSendResult> {
     if (this.inTransaction()) this.calledInTransaction = true;
     this.sent.push(message);
+    this.onSend?.();
     const next = this.script.shift();
     if (next instanceof Error) throw next;
     return next ?? { outcome: 'ACCEPTED', providerMessageId: `prov-${this.sent.length}` };
@@ -119,6 +121,20 @@ describe('sending queued reminders', () => {
       ['fee_overdue', 'Member', '1 Dec 2026'],
     ]);
     expect(log(early.id)?.status).toBe('SENT');
+  });
+
+  it('marks the row SENDING with the claim time in sentAt while the message is with the provider', async () => {
+    const { sender, member, fee, queue, send, log } = setup();
+    const f = fee(member().membership.id, TODAY);
+    await queue();
+    let during: unknown[] = [];
+    sender.onSend = () => {
+      const row = log(f.id);
+      during = [row?.status, row?.sentAt instanceof Date];
+    };
+    await send();
+    expect(during).toEqual(['SENDING', true]);
+    expect(log(f.id)?.status).toBe('SENT');
   });
 
   it('sends to the account\'s current verified phone, and updates the row to it', async () => {
@@ -243,7 +259,7 @@ describe('provider outcomes and retries', () => {
     sender.script = [busy, busy, busy];
     expect(await send()).toEqual({ sent: 0, failed: 1, unknown: 0, cancelled: {} });
     expect([sender.sent.length, waits]).toEqual([3, [2_000, 5_000]]);
-    expect(log(f.id)).toMatchObject({ status: 'FAILED', errorCode: 'RATE_LIMITED' });
+    expect(log(f.id)).toMatchObject({ status: 'FAILED', errorCode: 'RATE_LIMITED', sentAt: null });
     expect(usage()).toEqual({ sentCount: 0, failedCount: 1 });
   });
 
@@ -254,7 +270,7 @@ describe('provider outcomes and retries', () => {
     sender.script = [{ outcome: 'REJECTED', errorCode: 'INVALID_NUMBER', retryable: false }];
     expect(await send()).toEqual({ sent: 0, failed: 1, unknown: 0, cancelled: {} });
     expect([sender.sent.length, waits]).toEqual([1, []]);
-    expect(log(f.id)).toMatchObject({ status: 'FAILED', errorCode: 'INVALID_NUMBER' });
+    expect(log(f.id)).toMatchObject({ status: 'FAILED', errorCode: 'INVALID_NUMBER', sentAt: null });
     expect(usage()).toEqual({ sentCount: 0, failedCount: 1 });
   });
 
@@ -265,7 +281,7 @@ describe('provider outcomes and retries', () => {
     sender.script = [{ outcome: 'UNKNOWN', errorCode: 'TIMEOUT' }];
     expect(await send()).toEqual({ sent: 0, failed: 0, unknown: 1, cancelled: {} });
     expect([sender.sent.length, waits]).toEqual([1, []]);
-    expect(log(f.id)).toMatchObject({ status: 'FAILED', errorCode: 'UNKNOWN_OUTCOME', errorMessage: 'TIMEOUT' });
+    expect(log(f.id)).toMatchObject({ status: 'FAILED', errorCode: 'UNKNOWN_OUTCOME', errorMessage: 'TIMEOUT', sentAt: null });
     expect(usage()).toEqual({ sentCount: 1, failedCount: 1 });
   });
 
