@@ -77,4 +77,41 @@ describe('envSchema', () => {
   it('rejects a malformed dev OTP code', () => {
     expect(envSchema.safeParse({ ...base, OTP_DEV_FIXED_CODE: '12345' }).success).toBe(false);
   });
+
+  it('defaults WhatsApp to disabled and the fee reminder job to off', () => {
+    const env = envSchema.parse(base);
+    expect(env.WHATSAPP_PROVIDER).toBe('disabled');
+    expect(env.FEE_REMINDERS_JOB_ENABLED).toBe(false);
+  });
+
+  it('allows WHATSAPP_PROVIDER=console in development and test', () => {
+    for (const NODE_ENV of ['development', 'test']) {
+      expect(envSchema.parse({ ...base, NODE_ENV, WHATSAPP_PROVIDER: 'console' }).WHATSAPP_PROVIDER).toBe('console');
+    }
+  });
+
+  it('rejects WHATSAPP_PROVIDER=console in production', () => {
+    // OTP_PROVIDER also defaults to console, which production refuses too, so look at which field is refused.
+    const refused = (env: Record<string, string>) => {
+      const result = envSchema.safeParse({ ...base, NODE_ENV: 'production', ...env });
+      return result.success ? [] : result.error.issues.map((issue) => issue.path.join('.'));
+    };
+    expect(refused({ WHATSAPP_PROVIDER: 'console' })).toContain('WHATSAPP_PROVIDER');
+    expect(refused({ WHATSAPP_PROVIDER: 'disabled' })).not.toContain('WHATSAPP_PROVIDER');
+    expect(refused({})).not.toContain('WHATSAPP_PROVIDER');
+  });
+
+  it('rejects an unknown WhatsApp provider', () => {
+    for (const WHATSAPP_PROVIDER of ['meta', 'Console', '']) {
+      expect(envSchema.safeParse({ ...base, WHATSAPP_PROVIDER }).success).toBe(false);
+    }
+  });
+
+  it('accepts only lowercase true or false for FEE_REMINDERS_JOB_ENABLED', () => {
+    expect(envSchema.parse({ ...base, FEE_REMINDERS_JOB_ENABLED: 'true' }).FEE_REMINDERS_JOB_ENABLED).toBe(true);
+    expect(envSchema.parse({ ...base, FEE_REMINDERS_JOB_ENABLED: 'false' }).FEE_REMINDERS_JOB_ENABLED).toBe(false);
+    for (const value of ['TRUE', 'True', '1', '0', 'yes', 'no', 'on', '']) {
+      expect([value, envSchema.safeParse({ ...base, FEE_REMINDERS_JOB_ENABLED: value }).success]).toEqual([value, false]);
+    }
+  });
 });

@@ -187,6 +187,7 @@ enum WhatsAppMessageStatus {
   DELIVERED
   READ
   FAILED
+  SENDING // claimed by a worker and handed (or about to be handed) to the provider; outcome not yet known
 }
 
 enum TemplateStatus {
@@ -590,10 +591,11 @@ model FeePayment {
 }
 
 // Editable WhatsApp reminder schedule, one row per gym.
+// whatsappEnabled is off until the owner explicitly enables reminders.
 model GymReminderSettings {
   id                     String   @id @default(uuid()) @db.Uuid
   gymId                  String   @unique @db.Uuid
-  whatsappEnabled        Boolean  @default(true)
+  whatsappEnabled        Boolean  @default(false)
   remindBeforeDays       Int      @default(3)
   remindOnDueDate        Boolean  @default(true)
   remindWhenOverdue      Boolean  @default(true)
@@ -1048,6 +1050,10 @@ model WhatsAppMessageLog {
   providerMessageId String?               @unique // matched by the delivery webhook
   // Prevents duplicate sends if a cron job runs twice, e.g. "fee:<memberFeeId>:BEFORE:2026-11-05"
   dedupeKey         String?               @unique
+  // IST date a fee reminder is for. Unique per membership: at most one fee reminder per membership per IST day.
+  // Fee reminder types require both gymMemberId and reminderDate (CHECK constraint in the migration), because
+  // unique indexes allow any number of NULLs. Null for every other type.
+  reminderDate      DateTime?             @db.Date
   errorCode         String?
   errorMessage      String?
   costInr           Decimal?              @db.Decimal(10, 4)
@@ -1062,13 +1068,20 @@ model WhatsAppMessageLog {
   memberFee MemberFee?        @relation(fields: [memberFeeId], references: [id], onDelete: SetNull)
   template  WhatsAppTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
 
+  @@unique([gymMemberId, reminderDate])
   @@index([gymId, queuedAt(sort: Desc)])
   @@index([gymMemberId])
   @@index([status])
   @@map("whatsapp_message_logs")
 }
 
-// Monthly counter per gym, used to enforce the message limit.
+// Monthly counter per gym (IST month), used to enforce the hard message limit.
+// sentCount is the allowance consumed or reserved, NOT the number of successful sends: it includes messages
+// that are QUEUED, SENDING or SENT (and later DELIVERED or READ), plus FAILED messages whose errorCode is
+// UNKNOWN_OUTCOME. It goes down only when a message is definitely not sent (cancelled before sending, expired,
+// or rejected by the provider). failedCount counts provider rejections and FAILED messages whose errorCode is
+// UNKNOWN_OUTCOME only. Both are changed only together with a conditional message status change, in
+// one transaction, and a CHECK constraint keeps them >= 0.
 model GymMessageUsage {
   id          String   @id @default(uuid()) @db.Uuid
   gymId       String   @db.Uuid
@@ -1081,6 +1094,22 @@ model GymMessageUsage {
 
   @@unique([gymId, period])
   @@map("gym_message_usage")
+}
+
+// Lease for scheduled jobs, so one application instance at a time runs a job, across instances and crashes.
+// Taken, renewed and released only with conditional SQL that uses the database clock. Every successful take
+// increments fenceToken. Work done under the lease re-checks (name, fenceToken, lockedUntil in the future) inside
+// its own transaction, so a worker whose lease expired and was taken over can no longer act as the owner.
+// @updatedAt only applies to Prisma Client writes: the raw SQL that takes, renews and releases the lease must set
+// "updatedAt" itself, with the same UTC database clock as lockedUntil.
+model JobLock {
+  name        String    @id
+  holder      String? // instance id of the current (or last) owner, for diagnostics
+  fenceToken  Int       @default(0)
+  lockedUntil DateTime? // null when released
+  updatedAt   DateTime  @default(now()) @updatedAt
+
+  @@map("job_locks")
 }
 
 // ================== 8. OWNER SUBSCRIPTION (TRIAL / RS 499) ===================
