@@ -3,6 +3,7 @@ import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
+import { TERMS_VERSION } from '../src/auth/auth.constants.js';
 import { ALLOWED_TEST_DATABASES, E2E_JWT_SECRET } from './support/e2e-env.js';
 
 // The database guard already ran (see test/support/e2e-setup.ts) before this file was loaded.
@@ -191,6 +192,20 @@ describe('sign-in and /auth/me', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]?.refreshTokenHash).toHaveLength(64);
     expect(sessions[0]?.refreshTokenHash).not.toBe(s.refresh);
+  });
+
+  it('stores the acceptance with its policy version and time, once per version', async () => {
+    const phone = newPhone();
+    const before = Date.now();
+    await signIn(phone);
+    const consents = () => prisma.consentRecord.findMany({ where: { user: { phone } }, orderBy: { grantedAt: 'asc' } });
+    const first = await consents();
+    expect(first.every((c) => c.version === TERMS_VERSION && Math.abs(c.grantedAt.getTime() - before) < 60_000)).toBe(true);
+    await signIn(phone, 'same version');
+    expect(await consents()).toHaveLength(2);
+    await prisma.consentRecord.updateMany({ where: { user: { phone } }, data: { version: '2020-01-01' } });
+    await signIn(phone, 'new version');
+    expect((await consents()).map((c) => c.version).sort()).toEqual(['2020-01-01', '2020-01-01', TERMS_VERSION, TERMS_VERSION]);
   });
 
   it('signs an existing user in again with different tokens', async () => {

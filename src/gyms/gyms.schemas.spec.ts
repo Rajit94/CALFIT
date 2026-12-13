@@ -72,6 +72,12 @@ describe('timingsSchema', () => {
 });
 
 describe('updateGymSchema', () => {
+  it('accepts updating the check-in radius to indoor-friendly values', () => {
+    for (const checkInRadiusM of [120, 150]) {
+      expect(updateGymSchema.safeParse({ checkInRadiusM }).success).toBe(true);
+    }
+  });
+
   it('accepts a single field and clears optional text with an empty string', () => {
     expect(updateGymSchema.safeParse({ name: 'New Name' }).success).toBe(true);
     expect(updateGymSchema.parse({ description: '' }).description).toBeNull();

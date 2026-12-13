@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import type { Env } from '../config/env.schema.js';
@@ -11,9 +11,12 @@ import { OtpService } from './otp.service.js';
 import { generateRefreshToken, hashRefreshToken } from './token.crypto.js';
 import { maskPhone } from './validation.js';
 
+const POLICY_CONSENTS = ['TERMS', 'PRIVACY'] as const;
+
 export interface VerifyOtpInput {
   phone: string;
   code: string;
+  acceptedTerms?: boolean | undefined;
   device?: { name?: string | undefined; platform?: string | undefined } | undefined;
 }
 
@@ -85,6 +88,12 @@ export class AuthService {
   // Registration and login are the same flow: a valid OTP signs you in,
   // and creates the account first if the phone number is new.
   async verifyOtpAndSignIn(input: VerifyOtpInput, client: ClientDetails): Promise<LoginResult> {
+    if (input.acceptedTerms !== true) {
+      throw new BadRequestException({
+        code: 'TERMS_NOT_ACCEPTED',
+        message: 'You must accept the Terms and Privacy Policy to continue.',
+      });
+    }
     const { phone } = input;
     await this.otp.verifyOtp(phone, input.code);
 
@@ -99,17 +108,27 @@ export class AuthService {
       if (!user) {
         isNewUser = true;
         user = await tx.user.create({ data: { phone, phoneVerifiedAt: now } });
-        await tx.consentRecord.createMany({
-          data: [
-            { userId: user.id, type: 'TERMS', version: TERMS_VERSION, ip: client.ip ?? null },
-            { userId: user.id, type: 'PRIVACY', version: TERMS_VERSION, ip: client.ip ?? null },
-          ],
-        });
       } else {
         assertCanSignIn(user.status);
         if (!user.phoneVerifiedAt) {
           user = await tx.user.update({ where: { id: user.id }, data: { phoneVerifiedAt: now } });
         }
+      }
+
+      // Every verify carries an explicit acceptance (checked above). It is stored once per document and policy
+      // version, so people who signed up earlier get a new record when TERMS_VERSION changes.
+      const recorded = isNewUser
+        ? []
+        : await tx.consentRecord.findMany({
+            where: { userId: user.id, type: { in: [...POLICY_CONSENTS] }, version: TERMS_VERSION, revokedAt: null },
+            select: { type: true },
+          });
+      const userId = user.id;
+      const missing = POLICY_CONSENTS.filter((type) => !recorded.some((row) => row.type === type));
+      if (missing.length > 0) {
+        await tx.consentRecord.createMany({
+          data: missing.map((type) => ({ userId, type, version: TERMS_VERSION, grantedAt: now, ip: client.ip ?? null })),
+        });
       }
 
       const session = await tx.session.create({

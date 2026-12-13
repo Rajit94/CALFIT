@@ -18,6 +18,7 @@ const access = (over: Partial<GymAccess> = {}): GymAccess => ({
   roles: ['OWNER'],
   gymStatus: 'ACTIVE',
   subscriptionStatus: 'TRIAL',
+  trialEndsAt: null,
   ...over,
 });
 
@@ -69,6 +70,15 @@ describe('GymAccessService', () => {
     const { service } = setup();
     expect(errorCode(() => service.assertWritable(access({ subscriptionStatus: 'READ_ONLY' })))).toBe('GYM_READ_ONLY');
     expect(errorCode(() => service.assertWritable(access({ gymStatus: 'SUSPENDED' })))).toBe('GYM_SUSPENDED');
+  });
+
+  it('treats an expired trial as read-only during access checks and writes', async () => {
+    const { db, user, gym, service } = setup();
+    db.seed.member({ gymId: gym.id, userId: user.id, role: 'OWNER' });
+    db.state.subs[0]!.trialEndsAt = new Date(Date.now() - 1);
+    const result = await service.requireOwner(user.id, gym.id);
+    expect(result.subscriptionStatus).toBe('READ_ONLY');
+    expect(errorCode(() => service.assertWritable(result))).toBe('GYM_READ_ONLY');
   });
 
   it('still lets people read a read-only or suspended gym', async () => {

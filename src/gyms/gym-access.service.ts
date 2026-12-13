@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { isUuid } from '../common/uuid.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { gymForbidden, gymNotFound, gymReadOnly, gymSuspended } from './gym-errors.js';
+import { effectiveSubscriptionStatus, trialHasExpired } from './trial.js';
 
 export type GymRoleName = 'OWNER' | 'TRAINER' | 'MEMBER';
 
@@ -12,6 +13,7 @@ export interface GymAccess {
   roles: GymRoleName[]; // every ACTIVE role this person has in the gym
   gymStatus: string;
   subscriptionStatus: string | null;
+  trialEndsAt: Date | null;
 }
 
 export function primaryRole(roles: readonly GymRoleName[]): GymRoleName {
@@ -32,16 +34,18 @@ export class GymAccessService {
       where: { gymId, userId, status: 'ACTIVE' },
       select: {
         role: true,
-        gym: { select: { status: true, subscription: { select: { status: true } } } },
+        gym: { select: { status: true, subscription: { select: { status: true, trialEndsAt: true } } } },
       },
     });
     const first = rows[0];
     if (!first) throw gymNotFound();
+    const subscription = first.gym.subscription;
     return {
       gymId,
       roles: rows.map((r) => r.role),
       gymStatus: first.gym.status,
-      subscriptionStatus: first.gym.subscription?.status ?? null,
+      subscriptionStatus: effectiveSubscriptionStatus(subscription),
+      trialEndsAt: subscription?.trialEndsAt ?? null,
     };
   }
 
@@ -51,9 +55,15 @@ export class GymAccessService {
     return access;
   }
 
-  // Reading always works. Writes are refused when the gym is suspended or its subscription is READ_ONLY.
+  // Reading always works. Writes are refused when the gym is suspended or its subscription is READ_ONLY,
+  // which includes a trial whose time is up (checked here again, so a slow request cannot outlive its trial).
   assertWritable(access: GymAccess): void {
     if (access.gymStatus === 'SUSPENDED') throw gymSuspended();
-    if (access.subscriptionStatus === 'READ_ONLY') throw gymReadOnly();
+    if (
+      access.subscriptionStatus === 'READ_ONLY' ||
+      trialHasExpired(access.subscriptionStatus, access.trialEndsAt)
+    ) {
+      throw gymReadOnly();
+    }
   }
 }

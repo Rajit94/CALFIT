@@ -6,13 +6,14 @@ import { ReminderAvailabilityService } from './reminder-availability.service.js'
 import { ReminderHistoryService } from './reminder-history.service.js';
 import { ReminderJobService } from './reminder-job.service.js';
 import { ReminderPreviewService } from './reminder-preview.service.js';
+import { ReminderPushService } from './reminder-push.service.js';
 import { ReminderQueueService } from './reminder-queue.service.js';
 import { ReminderSendService } from './reminder-send.service.js';
 import { ReminderSettingsController } from './reminder-settings.controller.js';
 import { ReminderSettingsService } from './reminder-settings.service.js';
 
 // WhatsApp fee reminders. GymsModule exports GymAccessService; WhatsAppModule exports the WhatsAppSender
-// chosen by WHATSAPP_PROVIDER.
+// chosen by WHATSAPP_PROVIDER. ReminderPushService sends in-app and push reminders whether or not WhatsApp is available.
 @Module({
   imports: [GymsModule, WhatsAppModule],
   controllers: [ReminderSettingsController, ReminderActivityController],
@@ -22,6 +23,7 @@ import { ReminderSettingsService } from './reminder-settings.service.js';
     ReminderQueueService,
     ReminderSendService,
     ReminderJobService,
+    ReminderPushService,
     ReminderHistoryService,
     ReminderPreviewService,
   ],

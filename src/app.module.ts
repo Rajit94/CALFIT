@@ -21,6 +21,8 @@ import { envSchema } from './config/env.schema.js';
 import { HealthModule } from './health/health.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 import { TrainersModule } from './trainers/trainers.module.js';
+import { NotificationsModule } from './notifications/notifications.module.js';
+import { AdminModule } from './admin/admin.module.js';
 
 @Module({
   imports: [
@@ -40,6 +42,8 @@ import { TrainersModule } from './trainers/trainers.module.js';
     DashboardModule,
     BroadcastsModule,
     FeeRemindersModule,
+    NotificationsModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [

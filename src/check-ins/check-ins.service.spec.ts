@@ -130,6 +130,16 @@ describe('member check-in', () => {
     expect(result.checkIn.distanceM).toBe(150);
   });
 
+  it('follows the radius the owner set: in at the limit, out one metre beyond it', async () => {
+    for (const radius of [120, 150]) {
+      const { member, gym, service, body } = setup();
+      gym.checkInRadiusM = radius;
+      const from = (metres: number) => service.checkIn(member.id, gym.id, body({ latitude: 23.1815 + metres / 111195 }));
+      expect(await failure(from(radius + 1))).toEqual({ status: 400, code: 'CHECKIN_TOO_FAR' });
+      expect((await from(radius)).checkIn.distanceM).toBe(radius);
+    }
+  });
+
   it('needs a finished profile; works in read-only gyms; is refused in suspended gyms', async () => {
     const { member, gym, sub, scan } = setup();
     member.profileCompletedAt = null;

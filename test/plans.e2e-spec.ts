@@ -250,6 +250,10 @@ describe('sending, history and archiving', () => {
     const copy = await prisma.workoutPlan.findUniqueOrThrow({ where: { id: first.json.assignments[0].planId } });
     expect([copy.isTemplate, copy.sourceTemplateId, copy.createdById]).toEqual([false, w.templateId, t2.person.id]);
 
+    const notified = await prisma.notification.findMany({ where: { gymId: gym.id, type: 'NEW_PLAN' } });
+    expect(notified).toHaveLength(1); // one alert for both plans
+    expect(notified[0]).toMatchObject({ body: 'Your workout and diet plans are ready.', data: { gymId: gym.id, memberId: aId } });
+
     const unassigned = await send(t1.person.token, gym.id, bId, { workoutTemplateId: w.templateId });
     expect([unassigned.status, unassigned.json.code]).toEqual([403, 'MEMBER_NOT_ASSIGNED']);
     expect((await send(owner.token, gym.id, bId, { workoutTemplateId: w.templateId })).status).toBe(201);

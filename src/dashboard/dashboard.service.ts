@@ -5,6 +5,7 @@ import { pageByKey } from '../common/key-page.js';
 import { fromDateOnly, istDateString, toDateOnly } from '../common/profile/age.js';
 import { fromPaise, toPaise } from '../fees/money.js';
 import { GymAccessService } from '../gyms/gym-access.service.js';
+import { effectiveSubscriptionStatus } from '../gyms/trial.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { QuietMembersQuery, TrendsQuery } from './dashboard.schemas.js';
 
@@ -150,7 +151,7 @@ export class DashboardService {
       team: { activeTrainers, activePlans },
       subscription: subscription
         ? {
-            status: subscription.status,
+            status: effectiveSubscriptionStatus(subscription) ?? subscription.status,
             trialEndsAt: subscription.trialEndsAt.toISOString(),
             currentPeriodEnd: iso(subscription.currentPeriodEnd),
             graceEndsAt: iso(subscription.graceEndsAt),

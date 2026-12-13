@@ -3,6 +3,7 @@ import { addDays } from '../common/date-only.js';
 import { istDayStart } from '../common/ist-boundaries.js';
 import { fromDateOnly, istDateString, toDateOnly } from '../common/profile/age.js';
 import { toPaise } from '../fees/money.js';
+import { effectiveSubscriptionStatus } from '../gyms/trial.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { REMINDER_SKIP_REASONS, REMINDER_TEMPLATE_CATEGORY } from './reminder-constants.js';
 import type { FeeReminderType, ReminderSkipReason } from './reminder-constants.js';
@@ -102,7 +103,7 @@ export async function queueInTransaction(tx: ReminderQueueDb, gymId: string, opt
   if (done) return { status: 'ALREADY_DONE' };
 
   // 2-4. Everything the plan needs, read under the lock.
-  const { input, phones, limit } = await readPlanInput(tx, gymId, today, null);
+  const { input, phones, limit } = await readPlanInput(tx, gymId, today, null, now);
   const plan = planReminders(input);
   const skipped = nonZero(plan.skipped);
   if (plan.toQueue.length === 0) return { status: 'NOTHING_QUEUED', skipped };
@@ -166,6 +167,7 @@ export async function readPlanInput(
   gymId: string,
   today: string,
   whenMissing: PlanSettings | null,
+  now = new Date(), // decides whether the gym's trial has ended
 ): Promise<PlanRead> {
   const month = today.slice(0, 7);
 
@@ -174,7 +176,7 @@ export async function readPlanInput(
   if (!gym) throw new Error('Gym not found');
   const subscription = await tx.gymSubscription.findUnique({
     where: { gymId },
-    select: { status: true, monthlyMessageLimit: true },
+    select: { status: true, trialEndsAt: true, monthlyMessageLimit: true },
   });
   const stored = await tx.gymReminderSettings.findUnique({
     where: { gymId },
@@ -261,7 +263,7 @@ export async function readPlanInput(
   return {
     input: {
       today,
-      gym: { status: gym.status, subscriptionStatus: subscription?.status ?? null, whatsappEnabled: settings.whatsappEnabled },
+      gym: { status: gym.status, subscriptionStatus: effectiveSubscriptionStatus(subscription, now), whatsappEnabled: settings.whatsappEnabled },
       settings,
       fees: planFees,
       sentKeys: new Set(existing.flatMap((row) => (row.dedupeKey ? [row.dedupeKey] : []))),

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { fromDateOnly, istDateString, parseIsoDate, toDateOnly } from '../common/profile/age.js';
 import { formatRupees, toPaise } from '../fees/money.js';
+import { effectiveSubscriptionStatus } from '../gyms/trial.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { WhatsAppSender } from '../whatsapp/whatsapp-sender.js';
 import type { WhatsAppSendResult, WhatsAppTemplateMessage } from '../whatsapp/whatsapp-sender.js';
@@ -164,7 +165,7 @@ export async function claimNext(tx: ReminderSendDb, gymId: string, today: string
   if (!row) return { kind: 'NONE' };
   const period = row.reminderDate ? toDateOnly(row.reminderDate).slice(0, 7) : today.slice(0, 7);
 
-  const checked = await check(tx, gymId, today, row, options.templates);
+  const checked = await check(tx, gymId, today, row, options);
   if (checked.kind === 'CANCEL') {
     const cancelled = await tx.whatsAppMessageLog.updateMany({
       where: { id: row.id, status: 'QUEUED' },
@@ -193,17 +194,17 @@ async function check(
   gymId: string,
   today: string,
   row: { type: string; templateId: string | null; gymMemberId: string | null; memberFeeId: string | null },
-  templates: Readonly<Record<FeeReminderType, ReminderTemplate>>,
+  { now, templates }: Pick<SendOptions, 'now' | 'templates'>,
 ): Promise<Checked> {
   const cancel = (reason: ReminderCancelReason): Checked => ({ kind: 'CANCEL', reason });
 
   const gym = await tx.gym.findUnique({ where: { id: gymId }, select: { status: true, name: true } });
-  const subscription = await tx.gymSubscription.findUnique({ where: { gymId }, select: { status: true } });
+  const subscription = await tx.gymSubscription.findUnique({ where: { gymId }, select: { status: true, trialEndsAt: true } });
   const settings = await tx.gymReminderSettings.findUnique({ where: { gymId }, select: { whatsappEnabled: true } });
   if (!gym) throw new Error('Gym not found');
   const gymReason = gymSkipReason({
     status: gym.status,
-    subscriptionStatus: subscription?.status ?? null,
+    subscriptionStatus: effectiveSubscriptionStatus(subscription, now),
     whatsappEnabled: settings?.whatsappEnabled ?? false,
   });
   if (gymReason) return cancel(gymReason);

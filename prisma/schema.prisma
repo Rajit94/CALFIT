@@ -310,7 +310,7 @@ model OtpRequest {
 model DeviceToken {
   id         String   @id @default(uuid()) @db.Uuid
   userId     String   @db.Uuid
-  token      String   @unique // FCM token
+  token      String   @unique // Expo push token
   platform   String
   createdAt  DateTime @default(now())
   lastUsedAt DateTime @default(now())

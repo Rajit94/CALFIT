@@ -74,6 +74,36 @@ describe('envSchema', () => {
     expect(result.success).toBe(false);
   });
 
+  it('allows production with MSG91 and rejects missing MSG91 credentials', () => {
+    const production = { ...base, NODE_ENV: 'production', OTP_PROVIDER: 'msg91' };
+    expect(envSchema.safeParse(production).success).toBe(false);
+    expect(envSchema.safeParse({
+      ...production,
+      MSG91_AUTH_KEY: 'msg91-secret',
+      MSG91_OTP_TEMPLATE_ID: 'approved-template',
+    }).success).toBe(true);
+    expect(envSchema.safeParse({
+      ...production,
+      MSG91_AUTH_KEY: 'msg91-secret',
+    }).success).toBe(false);
+  });
+
+  it('refuses the fixed development code in production even with a real provider', () => {
+    const production = {
+      ...base, NODE_ENV: 'production', OTP_PROVIDER: 'msg91', MSG91_AUTH_KEY: 'msg91-secret', MSG91_OTP_TEMPLATE_ID: 'approved-template',
+    };
+    expect(envSchema.safeParse(production).success).toBe(true);
+    expect(envSchema.safeParse({ ...production, OTP_DEV_FIXED_CODE: '123456' }).success).toBe(false);
+    expect(envSchema.safeParse({ ...production, MSG91_AUTH_KEY: '  ' }).success).toBe(false);
+  });
+
+  it('treats blank optional secrets as unset, and refuses a short admin key', () => {
+    const blank = envSchema.parse({ ...base, ADMIN_API_KEY: '', EXPO_ACCESS_TOKEN: ' ' });
+    expect([blank.ADMIN_API_KEY, blank.EXPO_ACCESS_TOKEN]).toEqual([undefined, undefined]);
+    expect(envSchema.safeParse({ ...base, ADMIN_API_KEY: 'short' }).success).toBe(false);
+    expect(envSchema.parse({ ...base, ADMIN_API_KEY: 'k'.repeat(32) }).ADMIN_API_KEY).toBe('k'.repeat(32));
+  });
+
   it('rejects a malformed dev OTP code', () => {
     expect(envSchema.safeParse({ ...base, OTP_DEV_FIXED_CODE: '12345' }).success).toBe(false);
   });

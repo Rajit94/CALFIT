@@ -131,6 +131,13 @@ describe('GymsService.getForUser and update', () => {
     expect(audit.ip).toBe('9.9.9.9');
   });
 
+  it('updates the check-in radius through the owner gym patch workflow', async () => {
+    const { db, service, user, gymId } = await ownedGym();
+    const result = await service.update(user.id, gymId, { checkInRadiusM: 150 } as never, undefined);
+    expect(result.checkInRadiusM).toBe(150);
+    expect(db.state.gyms[0]!.checkInRadiusM).toBe(150);
+  });
+
   it('refuses non-owners, read-only gyms and suspended gyms', async () => {
     const { db, service, user, gymId } = await ownedGym();
     const member = db.seed.user();

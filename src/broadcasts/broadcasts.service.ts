@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { addDays } from '../common/date-only.js';
 import { istDayStart } from '../common/ist-boundaries.js';
 import { istDateString } from '../common/profile/age.js';
@@ -14,8 +14,9 @@ import {
   MAX_PINNED_BROADCASTS,
 } from './broadcasts.constants.js';
 import type { CreateBroadcastDto, ListBroadcastsQuery } from './broadcasts.schemas.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 
-// Gym noticeboard. In-app only: no push and no WhatsApp are sent, so sendPush and sendWhatsApp are stored false.
+// Gym noticeboard. Push uses the notification dispatch hook; WhatsApp stays off because broadcasts are marketing.
 // A broadcast is pinned while isPinned is true and pinnedUntil is in the future; an expired pin needs no clean-up.
 // There is no edit: the owner deletes and sends again.
 
@@ -97,6 +98,7 @@ export class BroadcastsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly access: GymAccessService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   // B1.
@@ -104,7 +106,8 @@ export class BroadcastsService {
     const access = await this.access.requireOwner(ownerId, gymId);
     this.access.assertWritable(access);
 
-    return this.prisma.$transaction(async (tx) => {
+    let recipientUserIds: string[] = [];
+    const broadcast = await this.prisma.$transaction(async (tx) => {
       // One creation at a time per gym, so the daily and pin limits cannot be passed by parallel requests.
       await tx.$queryRaw`SELECT "id" FROM "gyms" WHERE "id" = ${gymId}::uuid FOR UPDATE`;
       const now = new Date(); // read after the lock: the day and the pins are judged at this moment
@@ -130,6 +133,8 @@ export class BroadcastsService {
       }
 
       const recipients = await tx.gymMember.findMany({ where: { gymId, status: 'ACTIVE' }, select: { userId: true } });
+      // The owner who wrote it needs no alert about it.
+      recipientUserIds = [...new Set(recipients.flatMap((row) => (row.userId && row.userId !== ownerId ? [row.userId] : [])))];
       const recipientsCount = countRecipients(recipients);
 
       const created = await tx.broadcast.create({
@@ -138,7 +143,7 @@ export class BroadcastsService {
           createdById: ownerId,
           title: dto.title,
           body: dto.body,
-          sendPush: false,
+          sendPush: true,
           sendWhatsApp: false,
           isPinned: dto.pin,
           pinnedUntil,
@@ -162,6 +167,15 @@ export class BroadcastsService {
       });
       return toBroadcastView(created, now);
     });
+    await this.notifications?.dispatch(recipientUserIds.map((userId) => ({
+      userId,
+      type: 'BROADCAST' as const,
+      title: dto.title,
+      body: dto.body,
+      gymId,
+      data: { gymId, broadcastId: broadcast.broadcastId },
+    })));
+    return broadcast;
   }
 
   // B2. Any ACTIVE person in the gym. pinned=true: the current pins only (at most 3, no paging);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addCalendarMonths, trialDaysLeft } from './trial.js';
+import { addCalendarMonths, effectiveSubscriptionStatus, trialDaysLeft } from './trial.js';
 
 const at = (iso: string) => new Date(iso);
 
@@ -27,5 +27,21 @@ describe('trialDaysLeft', () => {
     expect(trialDaysLeft(at('2026-11-05T09:00:00.000Z'), now)).toBe(1);
     expect(trialDaysLeft(at('2026-11-04T10:00:00.000Z'), now)).toBe(0);
     expect(trialDaysLeft(at('2026-10-01T00:00:00.000Z'), now)).toBe(0);
+  });
+});
+
+describe('effectiveSubscriptionStatus', () => {
+  const now = at('2026-12-12T12:00:00.000Z');
+
+  it('treats a trial as READ_ONLY from the exact moment it ends', () => {
+    expect(effectiveSubscriptionStatus({ status: 'TRIAL', trialEndsAt: at('2026-12-12T12:00:00.001Z') }, now)).toBe('TRIAL');
+    expect(effectiveSubscriptionStatus({ status: 'TRIAL', trialEndsAt: now }, now)).toBe('READ_ONLY');
+  });
+
+  it('leaves every other status alone, whatever the trial date', () => {
+    for (const status of ['ACTIVE', 'GRACE', 'READ_ONLY']) {
+      expect(effectiveSubscriptionStatus({ status, trialEndsAt: at('2026-01-01T00:00:00.000Z') }, now)).toBe(status);
+    }
+    expect(effectiveSubscriptionStatus(null, now)).toBeNull();
   });
 });

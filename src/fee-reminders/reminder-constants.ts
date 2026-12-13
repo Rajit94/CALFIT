@@ -69,6 +69,7 @@ export const FEE_REMINDERS_LAST_IST_HOUR = 19; // the 19:45 tick is the last
 
 // The job_locks row that only one app instance can hold at a time.
 export const FEE_REMINDERS_LEASE_NAME = 'fee_reminders';
+export const FEE_REMINDER_PUSH_LEASE_NAME = 'fee_reminder_push'; // in-app and push reminders, independent of WhatsApp
 export const FEE_REMINDERS_LEASE_TTL_MS = 5 * 60_000; // renewed after each gym
 
 // A message still SENDING this long after it was claimed (sentAt) is given up as UNKNOWN_OUTCOME.

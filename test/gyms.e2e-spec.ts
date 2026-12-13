@@ -6,7 +6,7 @@ import { addDays } from '../src/common/date-only.js';
 import { istDateString } from '../src/common/profile/age.js';
 import { addCalendarMonths } from '../src/gyms/trial.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
-import { ALLOWED_TEST_DATABASES } from './support/e2e-env.js';
+import { ALLOWED_TEST_DATABASES, E2E_ADMIN_API_KEY } from './support/e2e-env.js';
 
 // The database guard already ran (see test/support/e2e-setup.ts) before this file was loaded.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
@@ -66,8 +66,9 @@ function newPhone(): string {
   return phone;
 }
 
-async function api(method: string, path: string, opts: { body?: unknown; token?: string } = {}) {
+async function api(method: string, path: string, opts: { body?: unknown; token?: string; adminKey?: string } = {}) {
   const headers: Record<string, string> = {};
+  if (opts.adminKey) headers['x-admin-api-key'] = opts.adminKey;
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
   const res = await fetch(`${baseUrl}/api/v1${path}`, {
@@ -351,6 +352,14 @@ describe('joining a gym', () => {
     expect(approvedRow).toMatchObject({ status: 'ACTIVE', approvedById: owner.id });
     expect(approvedRow.joinedAt).not.toBeNull();
 
+    const inbox = await api('GET', '/users/me/notifications', { token: r1.token });
+    expect(inbox.json).toMatchObject({ items: [{ type: 'JOIN_APPROVED', gymId: gym.id, readAt: null }], nextCursor: null });
+    const read = (id: string, token = r1.token) => api('PATCH', `/users/me/notifications/${id}/read`, { token });
+    const inboxId = inbox.json.items[0].id as string;
+    expect((await read(inboxId, owner.token)).json).toEqual({ updated: false }); // someone else's
+    expect((await read('not-a-uuid')).json).toEqual({ updated: false });
+    expect((await read(inboxId)).json).toEqual({ updated: true });
+
     const detail = await api('GET', `/gyms/${gym.id}`, { token: r1.token });
     expect([detail.status, detail.json.myRole, 'code' in detail.json]).toEqual([200, 'MEMBER', false]);
     const preview = await api('GET', `/gyms/preview?code=${gym.code}`, { token: r1.token });
@@ -449,6 +458,158 @@ describe('read-only and suspended gyms', () => {
     expect((await join(person, gym.code)).json.code).toBe('GYM_NOT_FOUND');
     expect((await api('PATCH', `/gyms/${gym.id}`, { token: owner.token, body: { name: 'Nope Nope' } })).json.code).toBe('GYM_SUSPENDED');
     expect((await api('GET', `/gyms/${gym.id}`, { token: owner.token })).status).toBe(200);
+  });
+});
+
+describe('an ended trial and the internal admin control', () => {
+  const admin = (gymId: string, body: Json, adminKey = E2E_ADMIN_API_KEY) =>
+    api('PATCH', `/internal/admin/gyms/${gymId}/subscription`, { adminKey, body });
+  const rename = (owner: Person, gymId: string) => api('PATCH', `/gyms/${gymId}`, { token: owner.token, body: { name: 'Renamed Gym' } });
+
+  it('is read-only from the moment the trial ends, before any job has run, until an admin extends it', async () => {
+    const owner = await adult('tr');
+    const gym = await createGym(owner.token);
+    const person = await adult('trp');
+    await prisma.gymSubscription.update({ where: { gymId: gym.id }, data: { trialEndsAt: new Date(Date.now() - 1000) } });
+
+    expect((await rename(owner, gym.id)).json.code).toBe('GYM_READ_ONLY');
+    expect((await join(person, gym.code)).json.code).toBe('GYM_READ_ONLY');
+    const read = await api('GET', `/gyms/${gym.id}`, { token: owner.token });
+    expect(read.json.subscription).toMatchObject({ status: 'READ_ONLY', trialDaysLeft: null });
+
+    // The job has stored READ_ONLY by the time someone extends the trial: the date alone must be enough.
+    await prisma.gymSubscription.update({ where: { gymId: gym.id }, data: { status: 'READ_ONLY' } });
+    const trialEndsAt = new Date(Date.now() + 10 * DAY).toISOString();
+    const extended = await admin(gym.id, { trialEndsAt });
+    expect([extended.status, extended.json.status, extended.json.trialEndsAt]).toEqual([200, 'TRIAL', trialEndsAt]);
+    expect((await rename(owner, gym.id)).status).toBe(200);
+
+    expect((await admin(gym.id, { status: 'READ_ONLY' })).json.status).toBe('READ_ONLY');
+    expect((await rename(owner, gym.id)).json.code).toBe('GYM_READ_ONLY');
+    // A paid gym stays writable after its trial date.
+    expect((await admin(gym.id, { status: 'ACTIVE', trialEndsAt: '2026-01-01T00:00:00Z' })).json.status).toBe('ACTIVE');
+    expect((await rename(owner, gym.id)).status).toBe(200);
+    expect((await admin(gym.id, { status: 'TRIAL' })).json.code).toBe('TRIAL_END_IN_PAST');
+
+    const audits = await prisma.auditLog.findMany({ where: { gymId: gym.id, action: 'subscription.admin_updated' }, orderBy: { createdAt: 'asc' } });
+    expect(audits.map((a) => (a.metadata as Json).toStatus)).toEqual(['TRIAL', 'READ_ONLY', 'ACTIVE']);
+    await prisma.auditLog.deleteMany({ where: { gymId: gym.id } });
+  });
+
+  it('refuses a missing or wrong key, a user token, bad input and unknown gyms', async () => {
+    const owner = await adult('ta');
+    const gym = await createGym(owner.token);
+    const path = `/internal/admin/gyms/${gym.id}/subscription`;
+    expect((await api('PATCH', path, { body: { status: 'ACTIVE' } })).json.code).toBe('ADMIN_API_KEY_INVALID');
+    expect((await api('PATCH', path, { token: owner.token, body: { status: 'ACTIVE' } })).status).toBe(401);
+    expect((await admin(gym.id, { status: 'ACTIVE' }, 'x'.repeat(E2E_ADMIN_API_KEY.length))).status).toBe(401);
+    for (const body of [{}, { status: 'GRACE' }, { trialEndsAt: 'tomorrow' }, { status: 'ACTIVE', pricePerMonth: 0 }]) {
+      expect([body, (await admin(gym.id, body)).status]).toEqual([body, 400]);
+    }
+    for (const id of ['not-a-uuid', '33333333-3333-4333-8333-333333333333']) {
+      expect((await admin(id, { status: 'ACTIVE' })).json.code).toBe('SUBSCRIPTION_NOT_FOUND');
+    }
+    expect((await prisma.gymSubscription.findUniqueOrThrow({ where: { gymId: gym.id } })).status).toBe('TRIAL');
+  });
+});
+
+describe('internal admin: finding, viewing and suspending gyms', () => {
+  const ROOT = '/internal/admin/gyms';
+  const get = (path = '') => api('GET', `${ROOT}${path}`, { adminKey: E2E_ADMIN_API_KEY });
+  const setStatus = (gymId: string, body: Json) => api('PATCH', `${ROOT}/${gymId}/status`, { adminKey: E2E_ADMIN_API_KEY, body });
+  const NOBODY = '33333333-3333-4333-8333-333333333333';
+  let owner: Person;
+  let older: Json;
+  let newer: Json;
+
+  beforeAll(async () => {
+    owner = await adult('ga');
+    const create = async (name: string) =>
+      (await api('POST', '/gyms', { token: owner.token, body: { name: `${name} ${tag}ga`, city: 'Jabalpur', latitude: 23.18, longitude: 79.98 } })).json;
+    older = await create('Older');
+    newer = await create('Newer');
+  });
+  afterAll(() => prisma.auditLog.deleteMany({ where: { gymId: { in: [older.id, newer.id] } } }));
+
+  it('is closed on every route without the admin key, even to a signed-in owner', async () => {
+    for (const [method, path] of [['GET', ''], ['GET', `/${older.id}`], ['GET', `/${older.id}/audit-log`], ['PATCH', `/${older.id}/status`]] as const) {
+      const body = method === 'PATCH' ? { status: 'SUSPENDED', reason: 'No key' } : undefined;
+      expect([path, (await api(method, `${ROOT}${path}`, { body })).status]).toEqual([path, 401]);
+      expect([path, (await api(method, `${ROOT}${path}`, { body, token: owner.token })).status]).toEqual([path, 401]);
+    }
+  });
+
+  it('searches by name and code, pages newest first, and never shows a full phone or the QR secret', async () => {
+    const ids = (res: { json: Json }) => res.json.items.map((g: Json) => g.gymId);
+    const all = await get(`?q=${tag.toUpperCase()}GA`);
+    expect([all.status, ids(all), all.json.nextCursor]).toEqual([200, [newer.id, older.id], null]);
+    expect(all.json.items[0]).toMatchObject({
+      name: newer.name, code: newer.code, city: 'Jabalpur', status: 'ACTIVE',
+      owners: [{ userId: owner.id, name: 'User ga', phoneMasked: expect.stringMatching(/^\+91\*+\d{4}$/) }],
+      subscription: { status: 'TRIAL', trialDaysLeft: expect.any(Number) },
+    });
+    const { qrSecret } = await prisma.gym.findUniqueOrThrow({ where: { id: newer.id }, select: { qrSecret: true } });
+    for (const text of [all.text, (await get(`/${newer.id}`)).text]) {
+      expect(text).not.toContain(owner.phone);
+      expect(text).not.toContain(qrSecret);
+    }
+    expect(ids(await get(`?q=${older.code}`))).toEqual([older.id]);
+
+    const first = await get(`?q=${tag}ga&limit=1`);
+    expect([ids(first), first.json.nextCursor]).toEqual([[newer.id], newer.id]);
+    const second = await get(`?q=${tag}ga&limit=1&cursor=${first.json.nextCursor}`);
+    expect([ids(second), second.json.nextCursor]).toEqual([[older.id], null]);
+
+    for (const query of ['limit=0', 'limit=101', 'cursor=nope', 'q=x', 'status=DELETED', 'subscriptionStatus=PAID']) {
+      expect([query, (await get(`?${query}`)).json.code]).toEqual([query, 'VALIDATION_FAILED']);
+    }
+  });
+
+  it('filters by the effective subscription status, so an ended trial is READ_ONLY', async () => {
+    await prisma.gymSubscription.update({ where: { gymId: older.id }, data: { trialEndsAt: new Date(Date.now() - 1000) } });
+    const named = async (status: string) => (await get(`?q=${tag}ga&subscriptionStatus=${status}`)).json.items.map((g: Json) => g.gymId);
+    expect(await named('TRIAL')).toEqual([newer.id]);
+    expect(await named('READ_ONLY')).toEqual([older.id]);
+    expect(await named('ACTIVE')).toEqual([]);
+    expect((await get(`/${older.id}`)).json.subscription).toMatchObject({ status: 'READ_ONLY', trialDaysLeft: null });
+  });
+
+  it('shows one gym with its member counts', async () => {
+    const person = await adult('gap');
+    await join(person, newer.code);
+    const res = await get(`/${newer.id}`);
+    expect(res.json).toMatchObject({ gymId: newer.id, members: { active: 0, invited: 0, pending: 1 }, activeTrainers: 0, lastCheckInAt: null });
+  });
+
+  it('suspends and reactivates with a reason, once each, and shows both in the audit log', async () => {
+    const rename = () => api('PATCH', `/gyms/${newer.id}`, { token: owner.token, body: { city: 'Bhopal' } });
+    expect((await setStatus(newer.id, { status: 'SUSPENDED' })).json.code).toBe('VALIDATION_FAILED');
+    const suspended = await setStatus(newer.id, { status: 'SUSPENDED', reason: 'Fake listing' });
+    expect([suspended.status, suspended.json.status]).toEqual([200, 'SUSPENDED']);
+    expect((await setStatus(newer.id, { status: 'SUSPENDED', reason: 'Pressed twice' })).status).toBe(200);
+    expect((await rename()).json.code).toBe('GYM_SUSPENDED');
+    expect((await get(`?q=${tag}ga&status=SUSPENDED`)).json.items.map((g: Json) => g.gymId)).toEqual([newer.id]);
+
+    expect((await setStatus(newer.id, { status: 'ACTIVE', reason: 'Verified by phone' })).json.status).toBe('ACTIVE');
+    expect((await rename()).status).toBe(200);
+
+    const log = await get(`/${newer.id}/audit-log`);
+    expect(log.json.items.filter((a: Json) => a.action.startsWith('gym.admin_')).map((a: Json) => [a.action, a.actorId, a.metadata])).toEqual([
+      ['gym.admin_reactivated', null, { reason: 'Verified by phone' }],
+      ['gym.admin_suspended', null, { reason: 'Fake listing' }],
+    ]);
+    const first = await get(`/${newer.id}/audit-log?limit=1`);
+    expect(first.json.items[0].action).toBe('gym.updated');
+    const second = await get(`/${newer.id}/audit-log?limit=1&cursor=${first.json.nextCursor}`);
+    expect(second.json.items[0].action).toBe('gym.admin_reactivated');
+  });
+
+  it('answers 404 for unknown and malformed gym ids', async () => {
+    for (const id of [NOBODY, 'not-a-uuid']) {
+      for (const res of [await get(`/${id}`), await get(`/${id}/audit-log`), await setStatus(id, { status: 'SUSPENDED', reason: 'Nobody' })]) {
+        expect([res.status, res.json.code]).toEqual([404, 'GYM_NOT_FOUND']);
+      }
+    }
   });
 });
 

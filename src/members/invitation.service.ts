@@ -2,6 +2,7 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import { TERMS_VERSION } from '../auth/auth.constants.js';
 import { isUuid } from '../common/uuid.js';
 import { gymReadOnly } from '../gyms/gym-errors.js';
+import { effectiveSubscriptionStatus } from '../gyms/trial.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 
 const invitationNotFound = (): NotFoundException =>
@@ -34,7 +35,7 @@ export class InvitationService {
         id: true,
         status: true,
         joinedAt: true,
-        gym: { select: { name: true, status: true, subscription: { select: { status: true } } } },
+        gym: { select: { name: true, status: true, subscription: { select: { status: true, trialEndsAt: true } } } },
       },
     });
     if (!row || row.gym.status !== 'ACTIVE') throw invitationNotFound();
@@ -42,9 +43,8 @@ export class InvitationService {
       throw new ConflictException({ code: 'ALREADY_MEMBER', message: 'You are already a member of this gym.' });
     }
     if (row.status !== 'INVITED') throw invitationNotFound();
-    if (row.gym.subscription?.status === 'READ_ONLY') throw gymReadOnly();
-
     const now = new Date();
+    if (effectiveSubscriptionStatus(row.gym.subscription, now) === 'READ_ONLY') throw gymReadOnly();
     await this.prisma.$transaction(async (tx) => {
       // Only succeeds while the row is still INVITED, so two taps cannot both win.
       const result = await tx.gymMember.updateMany({

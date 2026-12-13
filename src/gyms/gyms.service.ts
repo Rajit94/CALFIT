@@ -16,7 +16,7 @@ import {
   TRIAL_PRICE_PER_MONTH,
 } from './gym.constants.js';
 import type { CreateGymDto, UpdateGymDto } from './gyms.schemas.js';
-import { addCalendarMonths, trialDaysLeft } from './trial.js';
+import { addCalendarMonths, effectiveSubscriptionStatus, trialDaysLeft } from './trial.js';
 
 export interface GymDetail {
   id: string;
@@ -315,15 +315,17 @@ export class GymsService {
       where: { gymId: gym.id, role: 'MEMBER', status: 'PENDING' },
     });
     const sub = gym.subscription;
+    const now = new Date();
+    const status = effectiveSubscriptionStatus(sub, now);
     return {
       ...base,
       code: gym.code,
       pendingJoinRequests: pending,
       subscription: sub
         ? {
-            status: sub.status,
+            status: status ?? sub.status,
             trialEndsAt: sub.trialEndsAt.toISOString(),
-            trialDaysLeft: sub.status === 'TRIAL' ? trialDaysLeft(sub.trialEndsAt, new Date()) : null,
+            trialDaysLeft: status === 'TRIAL' ? trialDaysLeft(sub.trialEndsAt, now) : null,
             currentPeriodEnd: sub.currentPeriodEnd ? sub.currentPeriodEnd.toISOString() : null,
             graceEndsAt: sub.graceEndsAt ? sub.graceEndsAt.toISOString() : null,
             pricePerMonth: Number(sub.pricePerMonth),
