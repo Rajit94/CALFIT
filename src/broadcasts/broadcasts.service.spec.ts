@@ -39,9 +39,10 @@ function setup() {
   db.seed.member({ gymId: gym.id, userId: db.seed.user().id, status: 'REMOVED' });
   db.seed.member({ gymId: gym.id, userId: db.seed.user().id, status: 'REJECTED' });
 
-  const service = new BroadcastsService(db.prisma as never, new GymAccessService(db.prisma as never));
+  const dispatch = vi.fn(async () => undefined);
+  const service = new BroadcastsService(db.prisma as never, new GymAccessService(db.prisma as never), { dispatch } as never);
   const audits = (action: string, gymId = gym.id) => db.state.audits.filter((a) => a.action === action && a.gymId === gymId);
-  return { db, gym, sub, other, otherOwner, owner, trainer, asha, service, audits };
+  return { db, gym, sub, other, otherOwner, owner, trainer, asha, service, audits, dispatch };
 }
 
 const bad = (input: unknown) => {
@@ -105,7 +106,7 @@ describe('create (B1)', () => {
       broadcastId: view.broadcastId, title: 'Gym closed Sunday', body: 'Maintenance.\nSee you Monday!', isPinned: false, pinnedUntil: null,
       recipientsCount: 5, sentAt: NOW.toISOString(), createdBy: { userId: owner.id, name: 'Owner' },
     });
-    expect(db.state.broadcasts[0]).toMatchObject({ gymId: gym.id, sendPush: false, sendWhatsApp: false, isPinned: false, pinnedUntil: null, sentAt: NOW });
+    expect(db.state.broadcasts[0]).toMatchObject({ gymId: gym.id, sendPush: true, sendWhatsApp: false, isPinned: false, pinnedUntil: null, sentAt: NOW });
     expect(db.control.rawCalls.some((c) => c.includes('FROM "gyms"') && c.includes('FOR UPDATE'))).toBe(true);
     const [audit] = audits('broadcast.created');
     expect(audit).toEqual({
@@ -116,6 +117,17 @@ describe('create (B1)', () => {
     expect(JSON.stringify(audit)).not.toContain('Sunday');
   });
 
+  it('notifies each linked recipient once, but not the owner who wrote it', async () => {
+    const { gym, owner, trainer, asha, service, dispatch } = setup();
+    const view = await service.create(owner.id, gym.id, dto());
+    const item = (userId: string) => ({
+      userId, type: 'BROADCAST', title: 'Gym closed Sunday', body: 'Maintenance.\nSee you Monday!', gymId: gym.id,
+      data: { gymId: gym.id, broadcastId: view.broadcastId },
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith([item(trainer.id), item(asha.id)]);
+  });
+
   it('pins until the IST midnight after pinDays calendar days', async () => {
     const { db, gym, owner, service, audits } = setup();
     const view = await service.create(owner.id, gym.id, pinned(7));
@@ -123,7 +135,7 @@ describe('create (B1)', () => {
     expect(audits('broadcast.created')[0]!.metadata).toEqual({ recipientsCount: 5, isPinned: true });
     expect((await service.create(owner.id, gym.id, pinned(1))).pinnedUntil).toBe('2026-12-04T18:30:00.000Z');
     expect((await service.create(owner.id, gym.id, pinned(30))).pinnedUntil).toBe('2027-01-02T18:30:00.000Z');
-    expect(db.state.broadcasts.every((b) => b.sendPush === false && b.sendWhatsApp === false)).toBe(true);
+    expect(db.state.broadcasts.every((b) => b.sendPush === true && b.sendWhatsApp === false)).toBe(true);
   });
 
   it('uses the IST date: just before midnight IST a 1-day pin ends within the minute', async () => {

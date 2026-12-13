@@ -4,6 +4,7 @@ import { Test } from '@nestjs/testing';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { addDays } from '../src/common/date-only.js';
 import { fromDateOnly, istDateString, toDateOnly } from '../src/common/profile/age.js';
+import { SubscriptionLifecycleService } from '../src/gyms/subscription-lifecycle.service.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
 import { ALLOWED_TEST_DATABASES } from './support/e2e-env.js';
 
@@ -289,6 +290,58 @@ describe('scanning in', () => {
   });
 });
 
+describe('radius changes by the owner', () => {
+  it('applies a wider radius to the next scan, at the limit and just beyond it', async () => {
+    const owner = await adult('wo');
+    const member = await adult('wm');
+    const gym = await createGym(owner.token, 'Basement');
+    await activate(owner, gym, member);
+    const at = (metres: number) => scan(member, owner, gym.id, { latitude: HERE.latitude + metres / 111195, accuracyM: 100 });
+    const setRadius = (checkInRadiusM: number) => api('PATCH', `/gyms/${gym.id}`, { token: owner.token, body: { checkInRadiusM } });
+
+    const narrowed = await setRadius(120);
+    expect([narrowed.status, narrowed.json.checkInRadiusM]).toEqual([200, 120]);
+    expect((await at(121)).json.code).toBe('CHECKIN_TOO_FAR');
+    expect((await at(150)).json.code).toBe('CHECKIN_TOO_FAR');
+    const widened = await setRadius(150);
+    expect([widened.status, widened.json.checkInRadiusM]).toEqual([200, 150]);
+    expect((await at(151)).json.code).toBe('CHECKIN_TOO_FAR');
+    const inside = await at(150);
+    expect([inside.status, inside.json.checkIn.distanceM]).toEqual([201, 150]);
+
+    for (const radius of [49, 501, 120.5]) {
+      expect([radius, (await setRadius(radius)).json.code]).toEqual([radius, 'VALIDATION_FAILED']);
+    }
+  });
+});
+
+describe('rest-day forgiveness', () => {
+  it('forgives one missed day, but starts again after two', async () => {
+    const owner = await adult('fo');
+    const gym = await createGym(owner.token, 'Forgiving');
+    const one = await adult('f1');
+    await activate(owner, gym, one);
+    await seedHistory(one.id, gym.id, [day(-3), day(-2)]);
+    expect((await scan(one, owner, gym.id)).json.streak).toMatchObject({ currentStreak: 3 });
+    const two = await adult('f2');
+    await activate(owner, gym, two);
+    await seedHistory(two.id, gym.id, [day(-4), day(-3)]);
+    expect((await scan(two, owner, gym.id)).json.streak).toMatchObject({ currentStreak: 1, longestStreak: 2 });
+  });
+
+  it('starts the run again when a void leaves more missed days than the rest day covers', async () => {
+    const owner = await adult('vo');
+    const gym = await createGym(owner.token, 'Voiding');
+    const member = await adult('vm');
+    await activate(owner, gym, member);
+    const ids = await seedHistory(member.id, gym.id, [day(-3), day(-2), day(-1)]);
+    expect((await scan(member, owner, gym.id)).json.streak.currentStreak).toBe(4);
+    const voidIt = (id: string) => api('POST', `/gyms/${gym.id}/check-ins/${id}/void`, { token: owner.token, body: { reason: 'Was not here' } });
+    expect((await voidIt(ids[2]!)).json.streak).toMatchObject({ currentStreak: 3 }); // one missed day: forgiven
+    expect((await voidIt(ids[1]!)).json.streak).toMatchObject({ currentStreak: 1 }); // two in a row: not
+  });
+});
+
 describe('concurrency', () => {
   it('lets exactly one of many simultaneous scans by one person win, including the first streak row', async () => {
     const owner = await adult('co');
@@ -461,6 +514,27 @@ describe('read-only and suspended gyms', () => {
     } finally {
       await prisma.gym.update({ where: { id: gym.id }, data: { status: 'ACTIVE' } });
     }
+  });
+});
+
+describe('an ended trial', () => {
+  it('blocks owner writes but keeps members and streaks, which carry on', async () => {
+    const owner = await adult('eo');
+    const member = await adult('em');
+    const gym = await createGym(owner.token, 'Ended');
+    const memberId = await activate(owner, gym, member);
+    await seedHistory(member.id, gym.id, [day(-2), day(-1)]);
+    const before = await prisma.gymMember.findUniqueOrThrow({ where: { id: memberId } });
+
+    await prisma.gymSubscription.update({ where: { gymId: gym.id }, data: { trialEndsAt: new Date(Date.now() - 1000) } });
+    const mark = await api('POST', `/gyms/${gym.id}/members/${memberId}/check-ins`, { token: owner.token });
+    expect([mark.status, mark.json.code]).toEqual([403, 'GYM_READ_ONLY']);
+    await app.get(SubscriptionLifecycleService).expireTrials(new Date());
+    expect((await prisma.gymSubscription.findUniqueOrThrow({ where: { gymId: gym.id } })).status).toBe('READ_ONLY');
+
+    expect(await prisma.gymMember.findUniqueOrThrow({ where: { id: memberId } })).toEqual(before);
+    expect((await streakOf(member)).json).toMatchObject({ currentStreak: 2, totalCheckIns: 2 });
+    expect((await scan(member, owner, gym.id)).json.streak).toMatchObject({ currentStreak: 3 });
   });
 });
 

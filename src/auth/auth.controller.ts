@@ -118,7 +118,7 @@ export class AuthController {
     @ClientInfo() client: ClientDetails,
   ) {
     return this.auth.verifyOtpAndSignIn(
-      { phone: body.phone, code: body.code, device: body.device },
+      { phone: body.phone, code: body.code, acceptedTerms: body.acceptedTerms, device: body.device },
       client,
     );
   }

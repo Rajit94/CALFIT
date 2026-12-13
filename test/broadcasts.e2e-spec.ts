@@ -173,12 +173,17 @@ describe('sending and reading broadcasts', () => {
       recipientsCount: 4, sentAt: res.json.sentAt, createdBy: { userId: owner.id, name: 'User so' },
     });
     const row = await prisma.broadcast.findUniqueOrThrow({ where: { id: res.json.broadcastId } });
-    expect(row).toMatchObject({ gymId: gym.id, sendPush: false, sendWhatsApp: false, isPinned: false, pinnedUntil: null, recipientsCount: 4 });
+    expect(row).toMatchObject({ gymId: gym.id, sendPush: true, sendWhatsApp: false, isPinned: false, pinnedUntil: null, recipientsCount: 4 });
     const audits = await prisma.auditLog.findMany({ where: { gymId: gym.id, action: 'broadcast.created' } });
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ actorId: owner.id, entityType: 'broadcast', entityId: row.id, metadata: { recipientsCount: 4, isPinned: false } });
     expect(audits[0]!.metadata).toEqual({ recipientsCount: 4, isPinned: false });
     expect(audits[0]!.createdAt.getTime()).toBe(row.sentAt!.getTime());
+
+    // Everyone with an account gets an in-app notification, except the owner who wrote it.
+    const notified = await prisma.notification.findMany({ where: { gymId: gym.id, type: 'BROADCAST' } });
+    expect(notified.map((n) => n.userId).sort()).toEqual([trainer.id, memberPerson.id].sort());
+    expect(notified[0]).toMatchObject({ title: NOTICE.title, body: NOTICE.body, data: { gymId: gym.id, broadcastId: row.id }, readAt: null });
 
     for (const person of [owner, trainer, memberPerson]) {
       const board = await list(person.token, gym.id);

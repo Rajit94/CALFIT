@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { fromDateOnly } from '../common/profile/age.js';
 import { isUuid } from '../common/uuid.js';
 import { issuesToException } from '../common/validation/validation-pipe.js';
@@ -19,12 +19,14 @@ import type { PlanKind } from './plans.constants.js';
 import type { HistoryQuery, SendPlanDto } from './plans.schemas.js';
 import { StaffAccessService } from './staff-access.js';
 import type { Staff } from './staff-access.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 
 @Injectable()
 export class PlanSendingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly staffAccess: StaffAccessService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   // B2. Clones each chosen template into a fixed copy and assigns it, one row per kind (D6), archiving the
@@ -107,6 +109,17 @@ export class PlanSendingService {
     const rows = await this.prisma.planAssignment.findMany({ where: { id: { in: ids } }, select: ASSIGNMENT_SELECT });
     const order = new Map(ids.map((id, i) => [id, i] as const));
     rows.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+    if (member.userId) {
+      const kinds = chosen.map(({ kind }) => kind.toLowerCase());
+      await this.notifications?.dispatch([{
+        userId: member.userId,
+        type: 'NEW_PLAN',
+        title: 'New plan assigned',
+        body: `Your ${kinds.join(' and ')} plan${kinds.length > 1 ? 's are' : ' is'} ready.`,
+        gymId,
+        data: { gymId, memberId: member.id },
+      }]);
+    }
     return { assignments: rows.map(toAssignmentView) };
   }
 
@@ -181,11 +194,11 @@ export class PlanSendingService {
 
   // ---------------------------------------------------------------- internals
 
-  private async findMember(gymId: string, memberId: string): Promise<{ id: string; status: string }> {
+  private async findMember(gymId: string, memberId: string): Promise<{ id: string; status: string; userId: string | null }> {
     if (!isUuid(memberId)) throw memberNotFound();
     const member = await this.prisma.gymMember.findFirst({
       where: { id: memberId, gymId, role: 'MEMBER' },
-      select: { id: true, status: true },
+      select: { id: true, status: true, userId: true },
     });
     if (!member) throw memberNotFound();
     return member;

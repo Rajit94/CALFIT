@@ -233,7 +233,7 @@ export class TrainersService {
         id: true,
         status: true,
         joinedAt: true,
-        gym: { select: { name: true, status: true, subscription: { select: { status: true } } } },
+        gym: { select: { name: true, status: true, subscription: { select: { status: true, trialEndsAt: true } } } },
       },
     });
     if (!row) throw invitationNotFound();
@@ -244,6 +244,7 @@ export class TrainersService {
       roles: [],
       gymStatus: row.gym.status,
       subscriptionStatus: row.gym.subscription?.status ?? null,
+      trialEndsAt: row.gym.subscription?.trialEndsAt ?? null,
     });
 
     const now = new Date();

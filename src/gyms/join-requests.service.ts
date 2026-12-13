@@ -14,8 +14,10 @@ import {
   tooMany,
 } from './gym-errors.js';
 import { JOIN_RETRY_AFTER_DAYS } from './gym.constants.js';
+import { effectiveSubscriptionStatus } from './trial.js';
 import type { JoinGymDto } from './gyms.schemas.js';
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, Optional } from '@nestjs/common';
+import { NotificationsService } from '../notifications/notifications.service.js';
 
 export interface JoinResult {
   gymId: string;
@@ -45,6 +47,7 @@ export class JoinRequestsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly access: GymAccessService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   async join(userId: string, dto: JoinGymDto, ip: string | undefined): Promise<JoinResult> {
@@ -52,10 +55,10 @@ export class JoinRequestsService {
 
     const gym = await this.prisma.gym.findUnique({
       where: { code: dto.code },
-      select: { id: true, name: true, status: true, subscription: { select: { status: true } } },
+      select: { id: true, name: true, status: true, subscription: { select: { status: true, trialEndsAt: true } } },
     });
     if (!gym || gym.status !== 'ACTIVE') throw gymNotFound();
-    if (gym.subscription?.status === 'READ_ONLY') throw gymReadOnly();
+    if (effectiveSubscriptionStatus(gym.subscription, now) === 'READ_ONLY') throw gymReadOnly();
 
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -249,7 +252,7 @@ export class JoinRequestsService {
 
     const row = await this.prisma.gymMember.findFirst({
       where: { id: memberId, gymId, role: 'MEMBER', status: 'PENDING' },
-      select: { id: true, joinedAt: true },
+      select: { id: true, userId: true, joinedAt: true },
     });
     if (!row) throw requestNotFound();
 
@@ -276,6 +279,17 @@ export class JoinRequestsService {
         },
       });
     });
+
+    if (approve && row.userId) {
+      await this.notifications?.dispatch([{
+        userId: row.userId,
+        type: 'JOIN_APPROVED',
+        title: 'Gym membership approved',
+        body: 'Your request to join the gym was approved.',
+        gymId,
+        data: { gymId, memberId: row.id },
+      }]);
+    }
 
     return { memberId: row.id, status: approve ? 'ACTIVE' : 'REJECTED' };
   }

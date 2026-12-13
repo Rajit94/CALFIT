@@ -62,6 +62,8 @@ function setup(existing?: Partial<UserRow>, otpError?: Error) {
       },
     },
     consentRecord: {
+      findMany: async ({ where }: { where: { userId: string; version: string } }) =>
+        consents.filter((c) => c.userId === where.userId && c.version === where.version && !c.revokedAt),
       createMany: async ({ data }: { data: Array<Record<string, unknown>> }) => {
         consents.push(...data);
         return { count: data.length };
@@ -107,7 +109,7 @@ const codeOf = (e: unknown): string | undefined =>
 describe('AuthService.verifyOtpAndSignIn', () => {
   it('creates a new user with consent records and a session, and issues tokens', async () => {
     const { service, users, consents, sessions, otp, jwt } = setup();
-    const result = await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    const result = await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
 
     expect(otp.verifyOtp).toHaveBeenCalledWith(PHONE, '123456');
     expect(result.isNewUser).toBe(true);
@@ -118,7 +120,7 @@ describe('AuthService.verifyOtpAndSignIn', () => {
     expect(users).toHaveLength(1);
     expect(users[0]?.phoneVerifiedAt).toBeInstanceOf(Date);
     expect(consents.map((c) => c.type)).toEqual(['TERMS', 'PRIVACY']);
-    expect(consents.every((c) => c.version === '2026-11-04')).toBe(true);
+    expect(consents.every((c) => c.version === '2026-11-04' && c.grantedAt instanceof Date)).toBe(true);
 
     expect(sessions).toHaveLength(1);
     expect(sessions[0]?.refreshTokenHash).toBe(hashRefreshToken(result.refreshToken));
@@ -135,14 +137,14 @@ describe('AuthService.verifyOtpAndSignIn', () => {
 
   it('links invited memberships for the verified phone after signing in a new user', async () => {
     const { service, links, users } = setup();
-    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
     expect(links.linkByPhone).toHaveBeenCalledTimes(1);
     expect(links.linkByPhone).toHaveBeenCalledWith(users[0]?.id, PHONE, '1.2.3.4');
   });
 
   it('also links for an existing user, because invitations can arrive after sign-up', async () => {
     const { service, links } = setup({});
-    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
     expect(links.linkByPhone).toHaveBeenCalledWith('user0', PHONE, '1.2.3.4');
   });
 
@@ -151,7 +153,7 @@ describe('AuthService.verifyOtpAndSignIn', () => {
     links.linkByPhone.mockRejectedValueOnce(new Error('db down'));
     const logged = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
 
-    const result = await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    const result = await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
 
     expect(result.accessToken).toBeTruthy();
     expect(result.refreshToken).toBeTruthy();
@@ -164,35 +166,49 @@ describe('AuthService.verifyOtpAndSignIn', () => {
 
   it('does not link for a suspended account', async () => {
     const { service, links } = setup({ status: 'SUSPENDED' });
-    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client).catch(() => undefined);
+    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client).catch(() => undefined);
     expect(links.linkByPhone).not.toHaveBeenCalled();
   });
 
   it('does not link when the OTP check fails', async () => {
     const { service, links } = setup(undefined, new Error('bad code'));
-    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client).catch(() => undefined);
+    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client).catch(() => undefined);
     expect(links.linkByPhone).not.toHaveBeenCalled();
   });
 
-  it('signs in an existing user without creating a user or consent records', async () => {
+  it('records the acceptance once per policy version for an existing user', async () => {
+    const { service, consents } = setup({});
+    consents.push({ userId: 'user0', type: 'TERMS', version: '2020-01-01' }, { userId: 'user0', type: 'PRIVACY', version: '2020-01-01' });
+    const signIn = () => service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
+    await signIn();
+    expect(consents.slice(2)).toEqual([
+      { userId: 'user0', type: 'TERMS', version: '2026-11-04', grantedAt: expect.any(Date), ip: '1.2.3.4' },
+      { userId: 'user0', type: 'PRIVACY', version: '2026-11-04', grantedAt: expect.any(Date), ip: '1.2.3.4' },
+    ]);
+    await signIn();
+    expect(consents).toHaveLength(4);
+  });
+
+  it('signs in an existing user who already accepted without creating a user or consent records', async () => {
     const { service, users, consents, sessions } = setup({});
-    const result = await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    consents.push({ userId: 'user0', type: 'TERMS', version: '2026-11-04' }, { userId: 'user0', type: 'PRIVACY', version: '2026-11-04' });
+    const result = await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
     expect(result.isNewUser).toBe(false);
     expect(users).toHaveLength(1);
-    expect(consents).toHaveLength(0);
+    expect(consents).toHaveLength(2);
     expect(sessions).toHaveLength(1);
   });
 
   it('marks the phone as verified for an existing user that was not yet verified', async () => {
     const { service, users } = setup({ phoneVerifiedAt: null });
-    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    await service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
     expect(users[0]?.phoneVerifiedAt).toBeInstanceOf(Date);
   });
 
   it('refuses a suspended account and creates no session', async () => {
     const { service, sessions } = setup({ status: 'SUSPENDED' });
     const error = await service
-      .verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client)
+      .verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client)
       .catch((e: unknown) => e);
     expect(codeOf(error)).toBe('ACCOUNT_SUSPENDED');
     expect(sessions).toHaveLength(0);
@@ -201,7 +217,7 @@ describe('AuthService.verifyOtpAndSignIn', () => {
   it('refuses a deleted account', async () => {
     const { service } = setup({ status: 'DELETED' });
     const error = await service
-      .verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client)
+      .verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client)
       .catch((e: unknown) => e);
     expect(codeOf(error)).toBe('ACCOUNT_DELETED');
   });
@@ -209,7 +225,7 @@ describe('AuthService.verifyOtpAndSignIn', () => {
   it('writes nothing when the OTP check fails', async () => {
     const { service, users, sessions } = setup(undefined, new Error('bad code'));
     await expect(
-      service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client),
+      service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client),
     ).rejects.toThrow('bad code');
     expect(users).toHaveLength(0);
     expect(sessions).toHaveLength(0);
@@ -218,15 +234,28 @@ describe('AuthService.verifyOtpAndSignIn', () => {
   it('stores device info, falling back to the User-Agent for the device name', async () => {
     const withDevice = setup();
     await withDevice.service.verifyOtpAndSignIn(
-      { phone: PHONE, code: '123456', device: { name: 'Pixel 8', platform: 'android' } },
+      { phone: PHONE, code: '123456', acceptedTerms: true, device: { name: 'Pixel 8', platform: 'android' } },
       client,
     );
     expect(withDevice.sessions[0]?.deviceName).toBe('Pixel 8');
     expect(withDevice.sessions[0]?.platform).toBe('android');
 
     const withoutDevice = setup();
-    await withoutDevice.service.verifyOtpAndSignIn({ phone: PHONE, code: '123456' }, client);
+    await withoutDevice.service.verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms: true }, client);
     expect(withoutDevice.sessions[0]?.deviceName).toBe('TestAgent/1.0');
     expect(withoutDevice.sessions[0]?.platform).toBeNull();
+  });
+
+  it('refuses signup when explicit terms acceptance is false or missing', async () => {
+    for (const acceptedTerms of [false, undefined]) {
+      const { service, users, sessions, otp } = setup();
+      const error = await service
+        .verifyOtpAndSignIn({ phone: PHONE, code: '123456', acceptedTerms }, client)
+        .catch((e: unknown) => e);
+      expect(codeOf(error)).toBe('TERMS_NOT_ACCEPTED');
+      expect(otp.verifyOtp).not.toHaveBeenCalled();
+      expect(users).toHaveLength(0);
+      expect(sessions).toHaveLength(0);
+    }
   });
 });

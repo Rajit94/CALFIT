@@ -46,7 +46,7 @@ export interface ReminderPlan {
 }
 
 // Overdue first, then due today, then before due.
-const TYPE_RANK: Record<FeeReminderType, number> = { FEE_REMINDER_OVERDUE: 0, FEE_REMINDER_DUE: 1, FEE_REMINDER_BEFORE: 2 };
+export const TYPE_RANK: Record<FeeReminderType, number> = { FEE_REMINDER_OVERDUE: 0, FEE_REMINDER_DUE: 1, FEE_REMINDER_BEFORE: 2 };
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 // Within one membership: type, then oldest due date, then fee id.

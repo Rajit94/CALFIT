@@ -1309,3 +1309,62 @@ describe('queueing reminders', () => {
     });
   });
 });
+
+describe('in-app and push reminders, which never depend on WhatsApp', () => {
+  it('reminds each member once a day, with no template, consent or WhatsApp switch', async () => {
+    const { owner, gym, gymId } = await ownerWithGym('n');
+    const due = await adult('nd');
+    const late = await adult('nl');
+    const paid = await adult('np');
+    const ids = [await activeMember(owner, gym, due), await activeMember(owner, gym, late), await activeMember(owner, gym, paid)];
+    const fee = (gymMemberId: string, dueDate: string, status: 'PENDING' | 'PAID' = 'PENDING') =>
+      prisma.memberFee.create({
+        data: {
+          gymId, gymMemberId, periodStart: new Date(`${dueDate}T00:00:00.000Z`), periodEnd: new Date(`${addDays(dueDate, 29)}T00:00:00.000Z`),
+          dueDate: new Date(`${dueDate}T00:00:00.000Z`), amount: 500, amountPaid: status === 'PAID' ? 500 : 0, status,
+        },
+      });
+    const dueFee = await fee(ids[0]!, today);
+    await fee(ids[1]!, addDays(today, 3)); // due soon, but the overdue one wins
+    const lateFee = await fee(ids[1]!, addDays(today, -3));
+    await fee(ids[2]!, today, 'PAID');
+
+    const { ReminderPushService } = await import('../src/fee-reminders/reminder-push.service.js');
+    const pushes = app.get(ReminderPushService);
+    const now = new Date();
+    expect(await pushes.tick(now)).toEqual({ status: 'DISABLED' }); // FEE_REMINDERS_JOB_ENABLED=false in e2e
+    expect(await pushes.notifyGym(gymId, now)).toBe(2);
+    expect(await pushes.notifyGym(gymId, now)).toBe(0); // a later tick the same day
+
+    const rows = await prisma.notification.findMany({ where: { gymId, type: 'FEE_REMINDER' } });
+    const of = (person: Person) => rows.filter((r) => r.userId === person.id);
+    expect(of(due)).toEqual([expect.objectContaining({ title: 'Fee due today', data: { gymId, feeId: dueFee.id } })]);
+    expect(of(late)).toEqual([expect.objectContaining({ title: 'Fee overdue', data: { gymId, feeId: lateFee.id } })]);
+    expect(of(paid)).toEqual([]);
+    expect(JSON.stringify(rows)).not.toContain('500'); // no amounts on a lock screen
+    expect(await prisma.whatsAppMessageLog.count({ where: { gymId } })).toBe(0);
+
+    // A gym whose trial has ended sends nothing, even before the lifecycle job has stored READ_ONLY.
+    await prisma.notification.deleteMany({ where: { gymId } });
+    await prisma.gymSubscription.update({ where: { gymId }, data: { trialEndsAt: new Date(now.getTime() - 1000) } });
+    expect(await pushes.notifyGym(gymId, now)).toBe(0);
+  });
+
+  it('runs the whole tick under its own lease, only inside the sending window', async () => {
+    const { owner, gym, gymId } = await ownerWithGym('k');
+    const person = await adult('km');
+    const memberId = await activeMember(owner, gym, person);
+    const date = new Date(`${today}T00:00:00.000Z`);
+    await prisma.memberFee.create({ data: { gymId, gymMemberId: memberId, periodStart: date, periodEnd: date, dueDate: date, amount: 500 } });
+    const { ReminderPushService } = await import('../src/fee-reminders/reminder-push.service.js');
+    const { NotificationsService } = await import('../src/notifications/notifications.service.js');
+    const enabled = { get: () => true } as never;
+    const make = () => new ReminderPushService(prisma, enabled, app.get(NotificationsService));
+    expect(await make().tick(new Date(`${today}T09:59:59+05:30`))).toEqual({ status: 'OUTSIDE_WINDOW' });
+
+    const noon = new Date(`${today}T12:00:00+05:30`);
+    const results = await Promise.all([make().tick(noon), make().tick(noon), make().tick(noon)]);
+    expect(results.filter((r) => r.status === 'DONE').length).toBeGreaterThanOrEqual(1);
+    expect(await prisma.notification.count({ where: { gymId, type: 'FEE_REMINDER' } })).toBe(1);
+  });
+});

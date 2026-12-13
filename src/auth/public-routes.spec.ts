@@ -1,5 +1,7 @@
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { describe, expect, it } from 'vitest';
+import { AdminApiKeyGuard } from '../admin/admin-api-key.guard.js';
+import { AdminController } from '../admin/admin.controller.js';
 import { AppController } from '../app.controller.js';
 import { HealthController } from '../health/health.controller.js';
 import { AuthMeController } from './auth-me.controller.js';
@@ -8,6 +10,7 @@ import { FeesController } from '../fees/fees.controller.js';
 import { PlansController } from '../fees/plans.controller.js';
 import { InvitationController } from '../members/invitation.controller.js';
 import { MembersController } from '../members/members.controller.js';
+import { NotificationsController } from '../notifications/notifications.controller.js';
 import { UsersController } from '../users/users.controller.js';
 import { SessionController } from './session.controller.js';
 import { AuthController } from './auth.controller.js';
@@ -74,6 +77,15 @@ describe('public routes', () => {
     ] as const) {
       expect(isPublic(GymsController.prototype[name])).toBe(false);
     }
+  });
+
+  it('keeps notifications protected, and the admin routes behind the admin key instead of a user token', () => {
+    expect(isPublic(NotificationsController)).toBe(false);
+    for (const name of ['list', 'markRead', 'registerDevice', 'unregisterDevice'] as const) {
+      expect(isPublic(NotificationsController.prototype[name])).toBe(false);
+    }
+    expect(isPublic(AdminController)).toBe(true);
+    expect(Reflect.getMetadata('__guards__', AdminController)).toEqual([AdminApiKeyGuard]);
   });
 
   it('keeps every profile route protected', () => {

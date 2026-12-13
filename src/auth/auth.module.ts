@@ -11,7 +11,7 @@ import { JwtAuthGuard } from './jwt-auth.guard.js';
 import { LogoutService } from './logout.service.js';
 import { ParentalConsentPolicy } from '../common/profile/parental-consent.policy.js';
 import { MeService } from './me.service.js';
-import { ConsoleOtpSender, OtpSender } from './otp-sender.js';
+import { createOtpSender, OtpSender } from './otp-sender.js';
 import { OtpService } from './otp.service.js';
 import { RefreshService } from './refresh.service.js';
 import { SessionController } from './session.controller.js';
@@ -38,7 +38,7 @@ import { SessionController } from './session.controller.js';
     GymMemberLinkService,
     ParentalConsentPolicy,
     OtpService,
-    { provide: OtpSender, useClass: ConsoleOtpSender },
+    { provide: OtpSender, inject: [ConfigService], useFactory: createOtpSender },
     // Protects every route unless it is marked @Public().
     { provide: APP_GUARD, useClass: JwtAuthGuard },
   ],
